@@ -992,7 +992,8 @@ func (t *TailcatNode) Regions() (RegionInfo, []RegionInfo) {
 		dm, err := tailcat.FetchDERPMap(ctx, tailcat.DERPMapURL(url))
 		cancel()
 		if err == nil {
-			byHost = make(map[string]RegionInfo)
+			fresh := make([]RegionInfo, 0, len(dm.Regions))
+			hosts := make(map[string]RegionInfo)
 			for _, r := range dm.Regions {
 				ri := RegionInfo{ID: int(r.RegionID), Code: r.RegionCode, Name: r.RegionName}
 				for _, n := range r.Nodes {
@@ -1000,17 +1001,25 @@ func (t *TailcatNode) Regions() (RegionInfo, []RegionInfo) {
 						ri.Nodes = append(ri.Nodes, n.HostName)
 					}
 				}
-				cached = append(cached, ri)
+				fresh = append(fresh, ri)
 				for _, h := range ri.Nodes {
-					byHost[h] = ri
+					hosts[h] = ri
 				}
 			}
-			sort.Slice(cached, func(i, j int) bool { return cached[i].ID < cached[j].ID })
-			t.mu.Lock()
-			t.regionsCache = cached
-			t.regionByHost = byHost
-			t.regionsCacheAt = time.Now()
-			t.mu.Unlock()
+			if len(fresh) > 0 {
+				// Replace the cache, never append to it: `cached` was read back
+				// out of it above, so appending added a whole extra copy of the
+				// DERP map on every refresh and the relay picker grew a set of
+				// duplicates per hour of uptime. An empty (but successful) map
+				// must not wipe what we already have either.
+				sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
+				t.mu.Lock()
+				t.regionsCache = fresh
+				t.regionByHost = hosts
+				t.regionsCacheAt = time.Now()
+				t.mu.Unlock()
+				cached, byHost = fresh, hosts
+			}
 		}
 	}
 	if hostname != "" {

@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -420,5 +423,95 @@ func TestTailcatWatchdogToleratesAnAlreadyTornDownPeer(t *testing.T) {
 	n.reapSilentPeers(time.Now().UnixMilli()) // no conn: a read error already evicted it
 	if len(n.awaitReply) != 0 {
 		t.Fatal("the stale wait must be cleared without a connection to close")
+	}
+}
+
+// tcDERPMap is a three-region DERP map with four hostnames total.
+const tcDERPMap = `{"Regions":{` +
+	`"1":{"RegionID":1,"RegionCode":"aa","RegionName":"Alpha","Nodes":[{"Name":"1a","RegionID":1,"HostName":"aa.example.net","DERPPort":443}]},` +
+	`"2":{"RegionID":2,"RegionCode":"bb","RegionName":"Bravo","Nodes":[{"Name":"2a","RegionID":2,"HostName":"bb.example.net","DERPPort":443},{"Name":"2b","RegionID":2,"HostName":"bb2.example.net","DERPPort":443}]},` +
+	`"3":{"RegionID":3,"RegionCode":"cc","RegionName":"Charlie","Nodes":[{"Name":"3a","RegionID":3,"HostName":"cc.example.net","DERPPort":443}]}}}`
+
+func tcMapServer(body string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, body)
+	}))
+}
+
+// Regression: the cached region list must be replaced on refresh, never
+// appended to. Appending added a whole extra copy of the DERP map every
+// regionCacheTTL, so the relay picker showed each region once per hour of
+// uptime until the daemon restarted.
+func TestTailcatRegionsDoNotAccumulateAcrossRefresh(t *testing.T) {
+	srv := tcMapServer(tcDERPMap)
+	defer srv.Close()
+
+	n := &TailcatNode{
+		logger:     &aimlessLogger{},
+		derpMapURL: srv.URL,
+		relay:      RelayConfig{Hostname: "derp.example.test"},
+	}
+
+	for i := 0; i < 3; i++ {
+		n.regionsCacheAt = time.Time{} // force our cache to look stale
+		cur, regions := n.Regions()
+
+		if len(regions) != 3 {
+			t.Fatalf("refresh %d: got %d regions, want 3 (list accumulating)", i+1, len(regions))
+		}
+		seen := map[int]bool{}
+		for _, r := range regions {
+			if seen[r.ID] {
+				t.Fatalf("refresh %d: duplicate region id %d", i+1, r.ID)
+			}
+			seen[r.ID] = true
+		}
+		for _, id := range []int{1, 2, 3} {
+			if !seen[id] {
+				t.Fatalf("refresh %d: region %d missing", i+1, id)
+			}
+		}
+
+		// The hostname index is replaced too: four hostnames, not 4 per refresh.
+		if got := len(n.regionByHost); got != 4 {
+			t.Fatalf("refresh %d: regionByHost has %d entries, want 4", i+1, got)
+		}
+
+		// The self-hosted early return must keep reporting region 900.
+		if cur.ID != int(selfHostedRegionID) || cur.Code != "custom" ||
+			cur.Name != "Self-hosted relay" ||
+			len(cur.Nodes) != 1 || cur.Nodes[0] != "derp.example.test" {
+			t.Fatalf("refresh %d: unexpected current region %+v", i+1, cur)
+		}
+	}
+}
+
+// A successful fetch that yields no regions must not wipe a good cache: the
+// picker would otherwise go empty for a whole TTL.
+func TestTailcatEmptyDERPMapKeepsCachedRegions(t *testing.T) {
+	good := tcMapServer(tcDERPMap)
+	defer good.Close()
+	empty := tcMapServer(`{"Regions":{}}`)
+	defer empty.Close()
+
+	n := &TailcatNode{
+		logger:     &aimlessLogger{},
+		derpMapURL: good.URL,
+		relay:      RelayConfig{Hostname: "derp.example.test"},
+	}
+	if _, regions := n.Regions(); len(regions) != 3 {
+		t.Fatalf("initial fetch: got %d regions, want 3", len(regions))
+	}
+
+	n.derpMapURL = empty.URL
+	n.regionsCacheAt = time.Time{}
+	if _, regions := n.Regions(); len(regions) != 3 {
+		t.Fatalf("after an empty map: got %d regions, want the 3 cached ones", len(regions))
+	}
+	// The hostname index backs current-region detection: an empty refresh must
+	// not leave it empty while the list still looks populated.
+	if got := len(n.regionByHost); got != 4 {
+		t.Fatalf("after an empty map: regionByHost has %d entries, want the 4 cached ones", got)
 	}
 }
