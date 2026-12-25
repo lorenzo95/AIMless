@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const buildVersion = "aimlessd/0.9.24"
+const buildVersion = "aimlessd/0.9.25"
 
 // protocolVersion identifies the wire format spoken to other daemons. Peers on a
 // different version are ignored rather than misparsed; there is no compat layer.
@@ -67,6 +67,7 @@ type apiMessage struct {
 	Relay           RelayConfig       `json:"relay,omitempty"`
 	Region          RegionInfo        `json:"region,omitempty"`
 	Regions         []RegionInfo      `json:"regions,omitempty"`
+	Paths           []peerPath        `json:"paths,omitempty"`
 	RestartRequired bool              `json:"restart_required,omitempty"`
 }
 
@@ -189,6 +190,7 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 			Relay:        s.node.RelayConfig(),
 			Region:       region,
 			Regions:      regions,
+			Paths:        s.node.PeerPaths(),
 		})
 	case "send":
 		s.handleSend(conn, req)

@@ -25,7 +25,7 @@ from .messages import MessagesView
 from .views import ActivityView, ContactsView
 from .notify import play_notification_sound, sound_enabled
 from .prefs import load_prefs, pref, save_prefs
-from .relay import is_tailcat, net_label, relay_tooltip, short_address
+from .relay import is_tailcat, net_label, paths_of, relay_tooltip, short_address
 from .relayctl import restart_daemon
 from .store import Store
 from .theme import THEMES, THEME_ENTRIES
@@ -538,6 +538,7 @@ class AimlessWindow(Gtk.Window):
                 "network-error-symbolic"))
         else:
             self._update_peers_label(st)
+            self.messages.set_paths(paths_of(st))
             tail = ""
             if tunnel is not None:
                 tail = f"  ·  ↗ {GLib.markup_escape_text(tunnel['host'])}"

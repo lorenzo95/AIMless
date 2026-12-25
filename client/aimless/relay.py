@@ -6,9 +6,22 @@ Kept separate so the transport wording lives in one place and can be tested
 without building a window.
 """
 import gi
+import time
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
+
+# How old a path reading may get before the label has to admit it.
+PATH_AGE_STALE_S = 60
+
+
+def _ago(seconds):
+    """Compact age for a path label: 3m, 2h, 4d."""
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))}m"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h"
+    return f"{int(seconds // 86400)}d"
 
 
 def is_tailcat(st):
@@ -18,12 +31,66 @@ def is_tailcat(st):
 
 def net_label(st):
     """Short network label for the status/route bars. Yggdrasil counts peers;
-    tailcat's relay state is already shown by the status dot, so no extra label."""
+    tailcat has no peer count, so it summarises how the buddy connections are
+    actually travelling (direct vs relayed)."""
     if not st:
         return "peers 0/0"
     if is_tailcat(st):
-        return ""
+        return path_summary(st)
     return f"peers {st.get('peers_up', 0)}/{st.get('peers_total', 0)}"
+
+
+def paths_of(st):
+    """node hex -> path entry from the status reply.
+
+    Empty for Yggdrasil (the transport cannot tell) and for an older daemon that
+    does not report paths, so callers treat "no entry" as unknown rather than as
+    a claim about the connection.
+    """
+    out = {}
+    for p in (st or {}).get("paths") or []:
+        node = p.get("node")
+        if node:
+            out[node] = p
+    return out
+
+
+def path_text(path, now=None):
+    """One-line description of how traffic to one peer travelled.
+
+    The daemon stamps every reading with the time it was taken, and a reading
+    deliberately outlives the tunnel it came from, so past PATH_AGE_STALE_S the
+    label says so too: it describes the last transfer we actually made rather than
+    claiming a path that may no longer exist.
+    """
+    if not path:
+        return ""
+    kind = path.get("kind")
+    ms = path.get("latency_ms")
+    stamp = f" · {ms} ms" if ms else ""
+    if kind == "direct":
+        text = f"direct {path.get('endpoint') or 'peer'}{stamp}"
+    elif kind == "relay":
+        where = path.get("region_code") or path.get("region_name") or path.get("region") or "relay"
+        text = f"relayed via {where}{stamp}"
+    else:
+        return ""
+    at = path.get("at") or 0
+    if at:
+        age = ((now if now is not None else time.time() * 1000) - at) / 1000.0
+        if age >= PATH_AGE_STALE_S:
+            text += f" · {_ago(age)} ago"
+    return text
+
+
+def path_summary(st):
+    """`direct 2 · relayed 1` for the route bar; '' while nothing is confirmed."""
+    entries = list(paths_of(st).values())
+    direct = sum(1 for p in entries if p.get("kind") == "direct")
+    relayed = sum(1 for p in entries if p.get("kind") == "relay")
+    if not direct and not relayed:
+        return ""
+    return f"direct {direct} · relayed {relayed}"
 
 
 def short_address(addr, n=28):

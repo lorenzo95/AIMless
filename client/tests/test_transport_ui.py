@@ -321,3 +321,102 @@ def test_relay_tooltip_surfaces_relay_error():
 def test_self_state_tailcat_relay_down():
     _, text = gtkui._self_state({"transport": "tailcat", "peers_up": 0, "peers_total": 1})
     assert text == "relay not reachable"
+
+
+# --- path reporting (direct vs relayed) ------------------------------------
+
+def test_net_label_reports_paths_on_tailcat():
+    st = {"transport": "tailcat", "paths": [
+        {"node": "a" * 64, "kind": "direct", "endpoint": "10.0.0.5:1234", "latency_ms": 9},
+        {"node": "b" * 64, "kind": "relay", "region": 12, "region_code": "ord", "latency_ms": 147},
+        {"node": "c" * 64, "kind": "pending"},
+    ]}
+    assert gtkui.net_label(st) == "direct 1 · relayed 1"
+
+
+def test_net_label_stays_quiet_until_a_path_is_confirmed():
+    assert gtkui.net_label({"transport": "tailcat"}) == ""
+    assert gtkui.net_label(
+        {"transport": "tailcat", "paths": [{"node": "x", "kind": "pending"}]}) == ""
+
+
+def test_net_label_still_counts_yggdrasil_peers():
+    st = {"transport": "yggdrasil", "peers_up": 2, "peers_total": 5}
+    assert gtkui.net_label(st) == "peers 2/5"
+
+
+def test_path_text_wording_per_kind():
+    assert gtkui.path_text(
+        {"kind": "direct", "endpoint": "10.0.0.5:1234", "latency_ms": 9}) == "direct 10.0.0.5:1234 · 9 ms"
+    assert gtkui.path_text(
+        {"kind": "relay", "region_code": "ord", "latency_ms": 147}) == "relayed via ord · 147 ms"
+    # No code yet (self-hosted region): fall back to the region id, no latency.
+    assert gtkui.path_text({"kind": "relay", "region": 900}) == "relayed via 900"
+    # Unknown must read as nothing rather than as a claim about the connection.
+    assert gtkui.path_text({"kind": "pending"}) == ""
+    assert gtkui.path_text(None) == ""
+
+
+def test_paths_of_indexes_by_node_and_survives_gaps():
+    st = {"paths": [{"node": "aa", "kind": "direct"}, {"kind": "direct"}, {}]}
+    assert gtkui.paths_of(st) == {"aa": {"node": "aa", "kind": "direct"}}
+    assert gtkui.paths_of(None) == {}
+    assert gtkui.paths_of({"transport": "yggdrasil"}) == {}
+
+
+def test_path_text_ages_a_stale_reading():
+    """Readings outlive the tunnel they came from, so an old one must say so."""
+    now = 1_700_000_000_000
+    fresh = {"kind": "direct", "endpoint": "10.0.0.5:1234", "at": now - 5_000}
+    assert gtkui.path_text(fresh, now=now) == "direct 10.0.0.5:1234"
+
+    stale = {"kind": "relay", "region_code": "ord", "at": now - 180_000}
+    assert gtkui.path_text(stale, now=now) == "relayed via ord · 3m ago"
+
+    # Past a day the age is hours, then days: the label stays one short line.
+    assert gtkui.path_text({"kind": "relay", "region": 900, "at": now - 5 * 3600_000},
+                           now=now) == "relayed via 900 · 5h ago"
+    assert gtkui.path_text({"kind": "relay", "region": 900, "at": now - 3 * 86400_000},
+                           now=now) == "relayed via 900 · 3d ago"
+
+    # An unreadable timestamp (older daemon that did not stamp) renders as before
+    # rather than inventing an age.
+    assert gtkui.path_text({"kind": "direct", "endpoint": "1.2.3.4:5"}) == "direct 1.2.3.4:5"
+
+
+def test_paths_of_carries_the_reading_time():
+    node = "ab" * 32
+    st = {"transport": "tailcat", "paths": [{"node": node, "kind": "relay",
+                                             "region": 900, "at": 123}]}
+    assert gtkui.paths_of(st)[node]["at"] == 123
+    assert gtkui.paths_of({"transport": "yggdrasil"}) == {}
+
+
+def test_supervisor_status_passes_paths_through(monkeypatch):
+    """The status dict the GUI reads is a field allowlist, so a new daemon field
+    has to be listed there or the interface never sees it. `paths` was missed:
+    the daemon reported direct/relayed for every buddy and the header stayed
+    blank. This pins the handover at the seam rather than in the helper."""
+    from aimless import session as sessionmod
+
+    node = "aa" * 32
+    entry = {"node": node, "kind": "direct", "endpoint": "10.0.0.5:1234",
+             "latency_ms": 7}
+
+    class _DC:
+        def __init__(self, sock):
+            pass
+
+        def request(self, op, timeout=None):
+            if op == "whoami":
+                return {"address": "tcADDR", "key": "nodekey"}
+            return {"peers": [], "transport": "tailcat", "paths": [entry]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sessionmod, "DaemonClient", _DC)
+    sup = object.__new__(sessionmod.DaemonSupervisor)
+    sup.sock = "/tmp/fake.sock"
+    sup.tunnel = None
+    assert gtkui.paths_of(sup.status()) == {node: entry}

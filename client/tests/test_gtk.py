@@ -3586,3 +3586,30 @@ def test_gui_tailcat_regenerate_removes_the_key_file(gtk_app, monkeypatch):
     assert keys.read_tailcat_key(datadir) is None, "the old tailcat identity must be gone"
     assert not os.path.exists(os.path.join(datadir, "tailcat.key"))
     assert restarted == [True], "the daemon must restart to generate a fresh key"
+
+
+def test_gui_thread_header_names_the_path(gtk_app):
+    """The daemon reports direct vs relayed per buddy; the open thread names it,
+    and an unconfirmed path removes the label instead of guessing."""
+    win = gtk_app["win"]
+    b_node = gtk_app["b_node"]
+    win.messages.thread_list.select_row(win.messages.threads[b_node]["row"])
+    pump(1.0)
+    header = win.messages.conversation_header
+
+    win.messages.set_paths({})
+    assert "direct" not in header.get_text()
+
+    win.messages.set_paths({b_node: {"kind": "direct", "endpoint": "10.0.0.5:1234", "latency_ms": 9}})
+    assert "direct 10.0.0.5:1234 · 9 ms" in header.get_text()
+
+    win.messages.set_paths({b_node: {"kind": "relay", "region_code": "ord", "latency_ms": 147}})
+    assert "relayed via ord · 147 ms" in header.get_text()
+    # The route bar carries the same facts as a count.
+    win.refresh_route({"transport": "tailcat", "address": "tcpabc", "peers_up": 1,
+                       "peers_total": 1, "mtu": 0, "build": "aimlessd/0.9.24",
+                       "paths": [{"node": b_node, "kind": "relay", "region_code": "ord"}]})
+    assert "direct 0 · relayed 1" in win.route_label.get_text()
+
+    win.messages.set_paths({b_node: {"kind": "pending"}})
+    assert "relayed" not in header.get_text()

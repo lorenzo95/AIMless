@@ -20,6 +20,7 @@ from .daemon import DaemonError
 from .notify import (notify_new_message, play_notification_sound, should_notify,
                      should_play_sound, sound_enabled)
 from .prefs import pref, save_prefs
+from .relay import path_text
 from .textutil import _human_size, linkify, safe_conv_id, sanitize_filename
 from .uibase import (C, _add_contact_from_roster, _presence_color, _presence_state,
                      _room_header_markup, _sidebar_title_markup, attachments_dir,
@@ -38,6 +39,7 @@ class MessagesView(Gtk.Box):
         self._history_busy = False
         self._catchup_busy = False
         self._catchup_attachments_busy = False
+        self._paths = {}              # node hex -> path entry from the daemon's status
         self._file_bufs = {}
         # Sent-file delivery tracking: (node, seq) -> delivery record, plus a
         # small buffer of already-seen acks so an ack that lands while a send is
@@ -513,6 +515,51 @@ class MessagesView(Gtk.Box):
         thread["row"] = row
         thread["widgets"] = {"title": title, "subtitle": subtitle, "badge": badge}
 
+    def set_paths(self, paths):
+        """Cache the daemon's per-peer path state and re-show it in the open thread.
+
+        The daemon stamps a peer's path when traffic actually crosses its tunnel,
+        and keeps the reading after the connection drops; the window hands the status
+        reply over here. A reading older than the daemon's own last transfer renders
+        with its age, so the header never implies a live path we did not measure."""
+        self._paths = dict(paths or {})
+        self._apply_path_label()
+
+    def _path_of(self, node):
+        return self._paths.get(node) or {}
+
+    def _dm_header_markup(self, thread):
+        """DM header: name, short node id, and how the traffic is travelling."""
+        conv = thread.get("conv") or ""
+        parts = [f"<big><b>{GLib.markup_escape_text(thread['screen'])}</b></big>",
+                 f"<span size='small' foreground='{C['subtitle']}'>{conv[:16]}…</span>"]
+        text = path_text(self._path_of(conv))
+        if text:
+            parts.append(f"<span size='small' foreground='{C['subtitle']}' "
+                         f"style='italic'>{GLib.markup_escape_text(text)}</span>")
+        return "  ".join(parts)
+
+    def _apply_path_label(self):
+        """Refresh whatever the selected thread says about its path.
+
+        A room has one path per member, so it goes on the header tooltip rather
+        than crowding the title line."""
+        sel = self.selected
+        if sel is None:
+            return
+        if sel.get("is_room"):
+            members = sel.get("members") or {}
+            lines = []
+            for node, info in members.items():
+                text = path_text(self._path_of(node))
+                if text:
+                    name = (info or {}).get("screen") or f"{node[:8]}…"
+                    lines.append(f"{name}: {text}")
+            self.conversation_header.set_tooltip_text("\n".join(lines) or None)
+        else:
+            self.conversation_header.set_markup(self._dm_header_markup(sel))
+
+
     def update_thread_row(self, node):
         thread = self.threads.get(node)
         if not thread or "row" not in thread:
@@ -622,6 +669,7 @@ class MessagesView(Gtk.Box):
             self.mute_btn.set_label("Unmute…" if self.app.session.cache.is_conversation_muted(conv) else "Mute…")
             self.block_btn.hide()
             self._render_member_chips(thread)
+            self._apply_path_label()
         else:
             self.delete_btn.hide()
             self.mute_btn.show()
@@ -629,9 +677,7 @@ class MessagesView(Gtk.Box):
             self.block_btn.show()
             self.block_btn.set_label("Block…")
             self._render_member_chips(None)
-            self.conversation_header.set_markup(
-                f"<big><b>{GLib.markup_escape_text(thread['screen'])}</b></big>"
-                f"  <span size='small' foreground='{C['subtitle']}'>{conv[:16]}…</span>")
+            self._apply_path_label()
         self._render_messages(conv, thread)
         self.stack.set_visible_child_name("conversation")
         self.load_history_async(conv)

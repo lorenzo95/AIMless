@@ -63,8 +63,9 @@ from .notify import (_NOTIFY, _NOTIFY_LOCK, _BEEP, _LAST_SOUND, SOUND_OPTIONS,
                      SOUND_MIN_GAP, _notify_init, notify_new_message, should_notify,
                      sound_command, sound_enabled, should_play_sound, _run_beep,
                      play_notification_sound, notify_init_async, desktop_notify)
-from .relay import (is_tailcat, net_label, short_address, relay_tooltip,
-                    REGION_COUNTRY, region_label, make_region_list)
+from .relay import (is_tailcat, net_label, paths_of, path_summary, path_text,
+                    short_address, relay_tooltip, REGION_COUNTRY, region_label,
+                    make_region_list)
 from .peerdialog import open_external, PeerListBox, ask_peers
 
 from .uibase import (

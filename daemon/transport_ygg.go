@@ -41,6 +41,11 @@ const transportName = "yggdrasil"
 // AddPeerAddr is a no-op for Yggdrasil: peers are routed by node key.
 func (y *YggNode) AddPeerAddr(id PeerID, addr string) {}
 
+// PeerPaths is not meaningful for Yggdrasil: there is no relay-vs-direct notion
+// per peer, the mesh routes by node key. nil keeps "paths" out of the status
+// reply, so clients can read its absence as "this transport does not tell".
+func (y *YggNode) PeerPaths() []peerPath { return nil }
+
 // PeerStatuses is the status op's peer list. GetPeers reads a peer's RTT sample
 // without holding the lock the peer actor writes it with, so `go test -race` can
 // flag a race inside ironwood when a peer completes its handshake at the same

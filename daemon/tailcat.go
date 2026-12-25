@@ -21,6 +21,7 @@ import (
 
 	"github.com/tailscale/tailcat"
 	"go4.org/mem"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -105,6 +106,20 @@ const selfHostedRegionID tailcfg.DERPRegionID = 900
 // so the picker stays current without a fetch on every open.
 const regionCacheTTL = time.Hour
 
+// pathStampMinInterval bounds how often one peer's path is re-sampled, so a
+// burst of messages does not rebuild the status snapshot per packet.
+const pathStampMinInterval = 2 * time.Second
+
+// pathRefreshInterval is how often we are willing to disco-ping a peer we
+// dialled but never accepted a tunnel from. The ping is not passive: it triggers
+// the endpoint exchange that builds the very direct path it would report, so this
+// is deliberately slow. An aged label is honest; spending relay traffic to paint a
+// fresh one is not.
+const pathRefreshInterval = 30 * time.Second
+
+// pathPingTimeout bounds a background disco ping.
+const pathPingTimeout = 8 * time.Second
+
 // tailcatKeyset is the persisted identity: node key + pre-shared key + an
 // optional fixed DERP region. The address is stable across restarts only when
 // all three are restored together (the PSK is part of the address capability).
@@ -132,6 +147,17 @@ type TailcatNode struct {
 	conns      map[string]net.Conn        // peer hex -> live bidirectional connection
 	connects   map[string]chan struct{}   // peer hex -> in-flight/last connection attempt
 	awaitReply map[string]int64           // peer hex -> ms of the oldest reliable send still unanswered
+	// paths is the status op's per-peer path list: the last reading we took for
+	// each peer. Readings survive an evicted connection (see evictConn) and carry
+	// the time they were taken, so the UI can age them instead of implying they
+	// are live.
+	paths       map[string]peerPath
+	pathStamp   map[string]int64 // peer hex -> ms of the last path sample
+	pathAsked   map[string]int64 // peer hex -> ms of the last background ping
+	pathPinging map[string]bool  // peer hex -> a ping is in flight
+	// pathSource overrides the accepted-tunnel lookup. Tests inject it so the
+	// stamping decision can be exercised without a live server or relay.
+	pathSource func() []peerPath
 	hmu        sync.RWMutex
 	onPacket   func(from PeerID, payload []byte)
 	onPathUp   func(PeerID)
@@ -184,17 +210,20 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 		derpMapURL = "" // injected region (tests): no DERP map fetch
 	}
 	t := &TailcatNode{
-		datadir:    datadir,
-		priv:       priv,
-		psk:        psk,
-		logger:     log,
-		relay:      relay,
-		derpMapURL: derpMapURL,
-		addrs:      make(map[string]string),
-		clients:    make(map[string]*tailcat.Client),
-		conns:      make(map[string]net.Conn),
-		connects:   make(map[string]chan struct{}),
-		awaitReply: make(map[string]int64),
+		datadir:     datadir,
+		priv:        priv,
+		psk:         psk,
+		logger:      log,
+		relay:       relay,
+		derpMapURL:  derpMapURL,
+		addrs:       make(map[string]string),
+		clients:     make(map[string]*tailcat.Client),
+		conns:       make(map[string]net.Conn),
+		connects:    make(map[string]chan struct{}),
+		awaitReply:  make(map[string]int64),
+		pathStamp:   make(map[string]int64),
+		pathAsked:   make(map[string]int64),
+		pathPinging: make(map[string]bool),
 	}
 	if err := t.startServer(region, regionID, derpMapURL); err != nil {
 		return nil, err
@@ -444,6 +473,9 @@ func (t *TailcatNode) registerConn(peerHex string, c net.Conn) {
 		old.Close()
 	}
 	t.firePathUp(peerHex)
+	// A freshly accepted tunnel is the best moment to learn its path: the
+	// handshake is what discovered the endpoint, so the answer is current.
+	t.stampPath(peerHex)
 }
 
 // evictConn drops a peer's connection and client. When c is a specific conn
@@ -457,6 +489,9 @@ func (t *TailcatNode) evictConn(peerHex string, c net.Conn) {
 	if !stale {
 		delete(t.conns, peerHex)
 		delete(t.awaitReply, peerHex)
+		// The path reading is deliberately kept: it describes the last transfer we
+		// really made, which remains the best answer the UI has. It carries the
+		// time it was taken, so the label ages instead of lying about being live.
 		cl = t.clients[peerHex]
 		delete(t.clients, peerHex)
 	}
@@ -488,12 +523,14 @@ func (t *TailcatNode) readLoop(peerHex string, c net.Conn) {
 	}
 }
 
-// noteInbound records proof of life: anything arriving from the peer means the
-// path works, so whatever reliable send we were waiting on is answered.
+// noteInbound records proof of life and samples the path. Anything arriving from
+// the peer means the path works, so whatever reliable send we were waiting on is
+// answered, and the tunnel carrying it is exactly what the UI should describe.
 func (t *TailcatNode) noteInbound(peerHex string) {
 	t.mu.Lock()
 	delete(t.awaitReply, peerHex)
 	t.mu.Unlock()
+	t.stampPath(peerHex)
 }
 
 // noteReliableSend arms the silence watchdog for MSG/FILE only. One-way traffic
@@ -729,6 +766,8 @@ func (t *TailcatNode) send(to PeerID, payload []byte) (int, error) {
 		return 0, err
 	}
 	t.noteReliableSend(peerHex, payload)
+	// Traffic just crossed this tunnel, so this is when its path is worth knowing.
+	t.stampPath(peerHex)
 	return len(payload), nil
 }
 
@@ -778,6 +817,188 @@ func (t *TailcatNode) probeRelay() {
 	t.probeUp = up
 	t.probeErr = errStr
 	t.probeMu.Unlock()
+}
+
+// stampPath records how traffic to peerHex is travelling, from the connection we
+// are already using.
+//
+// Path type is a property of a transfer, not a background state: tailcat exposes
+// no path-change hook, and a disco ping is not passive - it triggers the endpoint
+// exchange that creates the very direct path it reports. So we sample only when
+// real traffic gives us a reason to, which also answers what the UI is actually
+// asking (did my messages go peer-to-peer) instead of holding a peer-level guess
+// warm with probe traffic.
+func (t *TailcatNode) stampPath(peerHex string) {
+	now := time.Now().UnixMilli()
+	t.mu.Lock()
+	if t.pathStamp == nil {
+		t.pathStamp = map[string]int64{}
+	}
+	if last, ok := t.pathStamp[peerHex]; ok && now-last < pathStampMinInterval.Milliseconds() {
+		t.mu.Unlock()
+		return
+	}
+	t.pathStamp[peerHex] = now
+	t.mu.Unlock()
+	// The tunnels our own server accepted are authoritative and free. An accepted
+	// conn is bidirectional, so the receiving side sees exactly the path the
+	// dialler used: CurAddr holds the peer's UDP endpoint when that is direct, and
+	// is empty when the traffic rode the relay.
+	for _, p := range t.acceptedPaths() {
+		if p.Node != peerHex {
+			continue
+		}
+		p.At = now
+		t.recordPath(peerHex, p)
+		return
+	}
+	// We dialled this peer and it never dialled us, so nothing was accepted and
+	// asking is the only way to learn. Do it in the background: the answer costs a
+	// round trip that a send must not wait for.
+	cl := t.claimPathPing(peerHex, now)
+	if cl == nil {
+		return
+	}
+	go func() {
+		defer func() {
+			t.mu.Lock()
+			t.pathPinging[peerHex] = false
+			t.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), pathPingTimeout)
+		res, err := cl.DiscoPing(ctx)
+		cancel()
+		p := classifyPath(peerHex, res, err)
+		p.At = now
+		t.recordPath(peerHex, p)
+	}()
+}
+
+// acceptedPaths reports the tunnels our own server accepted, as path entries.
+// Split out (with the pathSource seam) so stampPath's branch choice is testable
+// without a live relay.
+func (t *TailcatNode) acceptedPaths() []peerPath {
+	t.mu.Lock()
+	server, src := t.server, t.pathSource
+	t.mu.Unlock()
+	if src != nil {
+		return src()
+	}
+	if server == nil {
+		return nil
+	}
+	return pathsFromStatus(server.Status())
+}
+
+// claimPathPing decides whether peerHex is due for a background disco ping and,
+// if so, reserves the slot and hands back the client to ping. Only a peer we hold
+// a live client and connection for is worth asking, and only once per
+// pathRefreshInterval, because a ping is traffic rather than an observation.
+func (t *TailcatNode) claimPathPing(peerHex string, now int64) *tailcat.Client {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cl := t.clients[peerHex]
+	if cl == nil || t.conns[peerHex] == nil || t.pathPinging[peerHex] {
+		return nil
+	}
+	if t.pathAsked == nil {
+		t.pathAsked = map[string]int64{}
+	}
+	if now-t.pathAsked[peerHex] < pathRefreshInterval.Milliseconds() {
+		return nil
+	}
+	t.pathAsked[peerHex] = now
+	if t.pathPinging == nil {
+		t.pathPinging = map[string]bool{}
+	}
+	t.pathPinging[peerHex] = true
+	return cl
+}
+
+// pathsFromStatus maps the daemon's accepted tunnels onto path entries.
+//
+// Status.Peer is keyed by the peer's node key, which is the authoritative
+// identity; the value's own PublicKey is used only as a fallback in case a
+// future version stops filling the key.
+func pathsFromStatus(st *ipnstate.Status) []peerPath {
+	if st == nil {
+		return nil
+	}
+	out := make([]peerPath, 0, len(st.Peer))
+	for pub, p := range st.Peer {
+		if p == nil {
+			continue
+		}
+		hexKey := strings.TrimPrefix(pub.String(), "nodekey:")
+		if len(hexKey) != 64 || strings.Trim(hexKey, "0") == "" {
+			hexKey = strings.TrimPrefix(p.PublicKey.String(), "nodekey:")
+		}
+		if len(hexKey) != 64 || strings.Trim(hexKey, "0") == "" {
+			continue // unattributable entry: better dropped than mislabelled
+		}
+		path := peerPath{Node: hexKey, Kind: "relay", RegionName: p.Relay}
+		if p.CurAddr != "" {
+			path.Kind = "direct"
+			path.Endpoint = p.CurAddr
+			path.RegionName = ""
+		}
+		out = append(out, path)
+	}
+	return out
+}
+
+// classifyPath maps a disco pong onto the status vocabulary: Endpoint is set when
+// the answer came back over a direct UDP path, otherwise DERPRegionID names the
+// relay that carried it. Anything else stays pending - no label is better than a
+// wrong one.
+func classifyPath(hex string, res *ipnstate.PingResult, err error) peerPath {
+	p := peerPath{Node: hex, Kind: "pending"}
+	if err != nil || res == nil {
+		return p
+	}
+	if res.Endpoint != "" {
+		p.Kind = "direct"
+		p.Endpoint = res.Endpoint
+	} else if res.DERPRegionID != 0 {
+		p.Kind = "relay"
+		p.Region = int(res.DERPRegionID)
+		p.RegionCode = res.DERPRegionCode
+	} else {
+		return p
+	}
+	if res.LatencySeconds > 0 {
+		p.LatencyMs = int64(res.LatencySeconds * 1000)
+	}
+	return p
+}
+
+// recordPath publishes a reading immediately. A pending reading (a failed or
+// unanswered probe) never replaces a path we already know: no label beats a wrong
+// one, and the previous reading is still the best answer we have.
+func (t *TailcatNode) recordPath(hex string, p peerPath) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if p.Kind == "pending" {
+		if _, seen := t.paths[hex]; seen {
+			return
+		}
+	}
+	if t.paths == nil {
+		t.paths = map[string]peerPath{}
+	}
+	t.paths[hex] = p
+}
+
+// PeerPaths is the status op's per-peer path list (tailcat only).
+func (t *TailcatNode) PeerPaths() []peerPath {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]peerPath, 0, len(t.paths))
+	for _, p := range t.paths {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Node < out[j].Node })
+	return out
 }
 
 // relayReachable probes the configured relay with a short TCP dial (DERP listens

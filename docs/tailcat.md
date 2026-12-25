@@ -119,6 +119,18 @@ succeeds the relay leaves the data path entirely. (tailcat's own
 `https://tailcat.dev/derpmap.json` default is only a 4-region subset; the official
 relays accept tailcat connections too, so we default to the full map.)
 
+**Seeing which path is in use.** A buddy's thread header names the path its traffic
+actually took - `direct 203.0.113.9:51234` when hole-punching worked, or
+`relayed via sea` when it rode the DERP region - and the route bar counts both
+(`direct 3 · relayed 1`). A room lists one path per member in the header tooltip.
+The daemon samples a peer's path when traffic crosses that peer's tunnel rather than
+on a timer: tailcat exposes no path-change hook, and a path-discovery ping is not
+passive (it triggers the endpoint exchange that creates the very direct path it would
+report), so pinging on a beat manufactures the answer it reads. The last reading is
+kept after the tunnel drops and gains an age (`· 1m ago`), so an idle buddy shows what
+was last true instead of a stale claim. Yggdrasil routes by node key across the mesh
+with no per-peer relay-vs-direct notion, so nothing is shown there.
+
 **Regions.** Your DERP region is part of your tailcat address, so pick it once
 before sharing invites. On first run the nearest region is picked automatically
 and remembered, so your address stays the same across restarts. Choose a

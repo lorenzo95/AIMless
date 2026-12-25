@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,8 +16,11 @@ import (
 	"time"
 
 	"github.com/tailscale/tailcat"
+	"go4.org/mem"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration"
+	"tailscale.com/types/key"
 )
 
 // These tests exercise the tailcat Transport through the real Mail layer
@@ -513,5 +517,248 @@ func TestTailcatEmptyDERPMapKeepsCachedRegions(t *testing.T) {
 	// not leave it empty while the list still looks populated.
 	if got := len(n.regionByHost); got != 4 {
 		t.Fatalf("after an empty map: regionByHost has %d entries, want the 4 cached ones", got)
+	}
+}
+
+func TestClassifyPathMapsDiscoPongToPathKind(t *testing.T) {
+	hex := strings.Repeat("aa", 32)
+
+	if got := classifyPath(hex, nil, errors.New("no route")); got.Kind != "pending" {
+		t.Fatalf("failed probe: kind %q, want pending", got.Kind)
+	}
+
+	direct := classifyPath(hex, &ipnstate.PingResult{
+		Endpoint: "203.0.113.9:41112", LatencySeconds: 0.018}, nil)
+	if direct.Kind != "direct" || direct.Endpoint != "203.0.113.9:41112" || direct.LatencyMs != 18 {
+		t.Fatalf("direct pong classified as %+v", direct)
+	}
+	if direct.Region != 0 {
+		t.Fatal("a direct path must not report a relay region")
+	}
+
+	relay := classifyPath(hex, &ipnstate.PingResult{
+		DERPRegionID: 900, DERPRegionCode: "custom", LatencySeconds: 0.147}, nil)
+	if relay.Kind != "relay" || relay.Region != 900 || relay.RegionCode != "custom" || relay.LatencyMs != 147 {
+		t.Fatalf("relay pong classified as %+v", relay)
+	}
+	if relay.Endpoint != "" {
+		t.Fatal("a relayed path must not report an endpoint")
+	}
+
+	// A pong naming neither an endpoint nor a region proves nothing: report
+	// pending rather than guessing, and carry no latency with it.
+	unknown := classifyPath(hex, &ipnstate.PingResult{LatencySeconds: 0.5}, nil)
+	if unknown.Kind != "pending" || unknown.LatencyMs != 0 {
+		t.Fatalf("ambiguous pong classified as %+v", unknown)
+	}
+
+	if classifyPath(hex, &ipnstate.PingResult{}, nil).Node != hex {
+		t.Fatal("the peer hex must be carried through for the status list")
+	}
+}
+
+// A path is a property of a transfer, so a reading is published the moment it is
+// taken and the next reading of either kind replaces it. A pending reading (a
+// failed or unanswered probe) is the one exception: it must not erase what we
+// already know.
+func TestRecordPathPublishesImmediately(t *testing.T) {
+	n := &TailcatNode{}
+	hexKey := strings.Repeat("bb", 32)
+	relay := peerPath{Node: hexKey, Kind: "relay", Region: 900, At: 1}
+	direct := peerPath{Node: hexKey, Kind: "direct", Endpoint: "1.2.3.4:1", At: 2}
+
+	n.recordPath(hexKey, relay)
+	got := n.PeerPaths()
+	if len(got) != 1 || got[0].Kind != "relay" || got[0].At != 1 {
+		t.Fatalf("first reading: %+v, want it published with its timestamp", got)
+	}
+
+	n.recordPath(hexKey, direct)
+	if got = n.PeerPaths(); len(got) != 1 || got[0].Kind != "direct" || got[0].At != 2 {
+		t.Fatalf("after a differing reading: %+v, want it replaced at once", got)
+	}
+
+	// A failed probe keeps the last real answer rather than blanking it.
+	n.recordPath(hexKey, peerPath{Node: hexKey, Kind: "pending", At: 3})
+	if got = n.PeerPaths(); got[0].Kind != "direct" || got[0].At != 2 {
+		t.Fatalf("pending overwrote a known path: %+v", got[0])
+	}
+
+	// With nothing recorded yet, pending is still an honest "we do not know",
+	// which the UI renders as no label at all.
+	m := &TailcatNode{}
+	m.recordPath(hexKey, peerPath{Node: hexKey, Kind: "pending", At: 4})
+	if got = m.PeerPaths(); len(got) != 1 || got[0].Kind != "pending" {
+		t.Fatalf("pending on a fresh peer: %+v, want one pending entry", got)
+	}
+}
+
+// The connection dying says nothing about how the last transfer travelled, so the
+// reading must outlive it. Otherwise an idle buddy loses its label entirely.
+func TestPathReadingSurvivesConnectionEviction(t *testing.T) {
+	hexKey := strings.Repeat("cc", 32)
+	n := &TailcatNode{
+		conns:   map[string]net.Conn{},
+		clients: map[string]*tailcat.Client{},
+	}
+	n.conns[hexKey] = &net.TCPConn{}
+	n.recordPath(hexKey, peerPath{Node: hexKey, Kind: "direct", Endpoint: "1.2.3.4:1", At: 7})
+
+	n.evictConn(hexKey, n.conns[hexKey])
+
+	got := n.PeerPaths()
+	if len(got) != 1 || got[0].Kind != "direct" || got[0].At != 7 {
+		t.Fatalf("paths after evict: %+v, want the last reading kept", got)
+	}
+	if len(n.conns) != 0 || len(n.clients) != 0 {
+		t.Fatalf("evict left conns=%d clients=%d, want both cleared", len(n.conns), len(n.clients))
+	}
+}
+
+// stampPath takes the free reading from an accepted tunnel and needs no dialling.
+func TestStampPathUsesAcceptedTunnelWithoutDialling(t *testing.T) {
+	hexKey := strings.Repeat("dd", 32)
+	other := strings.Repeat("ee", 32)
+	var calls int
+	n := &TailcatNode{
+		conns:     map[string]net.Conn{},
+		clients:   map[string]*tailcat.Client{},
+		pathStamp: map[string]int64{},
+		pathAsked: map[string]int64{},
+		pathSource: func() []peerPath {
+			calls++
+			return []peerPath{
+				{Node: other, Kind: "direct", Endpoint: "10.0.0.9:1"},
+				{Node: hexKey, Kind: "relay", Region: 900, RegionName: "derp.example"},
+			}
+		},
+	}
+	n.stampPath(hexKey)
+
+	got := n.PeerPaths()
+	if len(got) != 1 {
+		t.Fatalf("paths after stamp: %+v, want only the peer we sampled", got)
+	}
+	if got[0].Kind != "relay" || got[0].At == 0 {
+		t.Fatalf("stamped entry: %+v, want the relay reading with a timestamp", got[0])
+	}
+	if len(n.pathAsked) != 0 {
+		t.Fatalf("an accepted tunnel still triggered a ping: %v", n.pathAsked)
+	}
+
+	// Back to back samples of the same peer collapse to one, so a burst of
+	// messages does not rebuild the status snapshot per packet.
+	for i := 0; i < 5; i++ {
+		n.stampPath(hexKey)
+	}
+	if calls != 1 {
+		t.Fatalf("accepted-tunnel lookups = %d, want 1 inside the rate limit", calls)
+	}
+}
+
+// A disco ping costs real traffic, so it is only taken for a peer we hold a live
+// client and connection for, once per refresh interval, and never twice at once.
+func TestClaimPathPingGating(t *testing.T) {
+	hexKey := strings.Repeat("ff", 32)
+	now := time.Now().UnixMilli()
+	n := &TailcatNode{
+		conns:       map[string]net.Conn{},
+		clients:     map[string]*tailcat.Client{},
+		pathAsked:   map[string]int64{},
+		pathPinging: map[string]bool{},
+	}
+	if cl := n.claimPathPing(hexKey, now); cl != nil {
+		t.Fatal("claimed a ping for a peer we have no client for")
+	}
+
+	// Client but no live connection: nothing to describe, so nothing to ask.
+	n.clients[hexKey] = &tailcat.Client{}
+	if cl := n.claimPathPing(hexKey, now); cl != nil {
+		t.Fatal("claimed a ping with no live connection")
+	}
+
+	n.conns[hexKey] = &net.TCPConn{}
+	if cl := n.claimPathPing(hexKey, now); cl == nil {
+		t.Fatal("refused the first ping for a live dialled peer")
+	}
+	if !n.pathPinging[hexKey] {
+		t.Fatal("the in-flight slot was not reserved")
+	}
+	// While one is in flight, no second ping stacks up however old the last ask.
+	if cl := n.claimPathPing(hexKey, now+int64(2*pathRefreshInterval/time.Millisecond)); cl != nil {
+		t.Fatal("two pings in flight for one peer")
+	}
+	n.pathPinging[hexKey] = false
+	if cl := n.claimPathPing(hexKey, now+int64(pathRefreshInterval/2/time.Millisecond)); cl != nil {
+		t.Fatal("pinged again before the refresh interval had passed")
+	}
+	if cl := n.claimPathPing(hexKey, now+int64(2*pathRefreshInterval/time.Millisecond)); cl == nil {
+		t.Fatal("refused a refresh once the interval had passed")
+	}
+}
+
+func TestPeerPathsSortedAndEmptyByDefault(t *testing.T) {
+	n := &TailcatNode{}
+	if got := n.PeerPaths(); len(got) != 0 {
+		t.Fatalf("fresh node reports %+v", got)
+	}
+	for _, hex := range []string{strings.Repeat("cc", 32), strings.Repeat("11", 32), strings.Repeat("bb", 32)} {
+		p := peerPath{Node: hex, Kind: "direct"}
+		// One reading each is enough to publish a first label.
+		n.recordPath(hex, p)
+	}
+	got := n.PeerPaths()
+	if len(got) != 3 {
+		t.Fatalf("got %d paths, want 3", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i-1].Node >= got[i].Node {
+			t.Fatalf("paths not sorted by node: %v", got)
+		}
+	}
+}
+
+func TestPathsFromStatusDistinguishesDirectAndRelay(t *testing.T) {
+	var rawA, rawB [32]byte
+	for i := range rawA {
+		rawA[i] = byte(0x10 + i)
+	}
+	for i := range rawB {
+		rawB[i] = byte(0x80 + i)
+	}
+	ka := key.NodePublicFromRaw32(mem.B(rawA[:]))
+	kb := key.NodePublicFromRaw32(mem.B(rawB[:]))
+
+	got := pathsFromStatus(&ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		ka: {CurAddr: "192.0.2.5:41641", Relay: "Seattle"},
+		kb: {Relay: "Seattle"},
+		{}: {CurAddr: "192.0.2.9:1", Relay: "Seattle"}, // zero key: unattributable
+	}})
+
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2 (unattributable dropped): %+v", len(got), got)
+	}
+	byNode := map[string]peerPath{}
+	for _, p := range got {
+		byNode[p.Node] = p
+	}
+	directPeer := byNode[hex.EncodeToString(rawA[:])]
+	relayPeer := byNode[hex.EncodeToString(rawB[:])]
+	if directPeer.Kind != "direct" || directPeer.Endpoint != "192.0.2.5:41641" || directPeer.RegionName != "" {
+		t.Fatalf("direct peer = %+v, want an endpoint and no relay name", directPeer)
+	}
+	if relayPeer.Kind != "relay" || relayPeer.RegionName != "Seattle" || relayPeer.Endpoint != "" {
+		t.Fatalf("relayed peer = %+v, want relayed via Seattle", relayPeer)
+	}
+	for i, p := range got {
+		if len(p.Node) != 64 || strings.Trim(p.Node, "0") == "" {
+			t.Fatalf("entry %d carries an unusable node id %q", i, p.Node)
+		}
+	}
+	if pathsFromStatus(nil) != nil {
+		t.Fatal("a nil status must report no paths")
+	}
+	if len(pathsFromStatus(&ipnstate.Status{})) != 0 {
+		t.Fatal("an empty status must report no paths")
 	}
 }

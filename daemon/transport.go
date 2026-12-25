@@ -34,6 +34,26 @@ type peerStatus struct {
 	Error string `json:"error,omitempty"`
 }
 
+// peerPath is one entry of the status op's "paths" list: how traffic to a given
+// peer is travelling right now. Only the tailcat transport can report it -
+// Yggdrasil routes by node key across the mesh, where the relay-vs-direct notion
+// does not exist - so the field is absent there.
+type peerPath struct {
+	Node string `json:"node"`
+	// Kind is "direct" (a hole-punched UDP path), "relay" (traffic riding a DERP
+	// region) or "pending" (asked, no answer yet).
+	Kind       string `json:"kind"`
+	Endpoint   string `json:"endpoint,omitempty"`    // "ip:port", when direct
+	Region     int    `json:"region,omitempty"`      // DERP region id, when relayed
+	RegionCode string `json:"region_code,omitempty"` // three-letter region code
+	RegionName string `json:"region_name,omitempty"` // region name, when that is all we have
+	LatencyMs  int64  `json:"latency_ms,omitempty"`  // RTT of the path actually used
+	// At is when we observed this, in unix ms. A reading outlives the tunnel it
+	// came from, so the UI can say how stale the claim is instead of implying it
+	// is current.
+	At int64 `json:"at,omitempty"`
+}
+
 // Transport is the daemon's network boundary. mail.go sends and receives
 // through it, api.go reads identity and peer/relay state from it, and main.go
 // constructs it. Two implementations: YggNode (default, build tag !tailcat) and
@@ -60,6 +80,9 @@ type Transport interface {
 	ConfiguredPeers() []string
 	SetPeers(peers []string) (added, removed []string, failed map[string]string)
 	PeerStatuses() []peerStatus
+	// PeerPaths reports the current per-peer outbound path type (tailcat only).
+	// Transports that cannot tell return nil, and the status op omits the field.
+	PeerPaths() []peerPath
 	MTU() int
 	DefaultPeers() []string
 	// AddPeerAddr registers a buddy's dial address (tailcat) and admits its

@@ -141,6 +141,9 @@ class DaemonSupervisor:
                 "relay": st.get("relay") or {},
                 "region": st.get("region") or {},
                 "regions": st.get("regions") or [],
+                # Per-peer direct/relayed path, tailcat only. Without this the
+                # UI allowlist silently swallows the daemon's readings.
+                "paths": st.get("paths") or [],
             }
         except Exception:
             return None
