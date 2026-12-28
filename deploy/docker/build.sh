@@ -14,7 +14,7 @@ set -e
 cd "$(dirname "$0")"
 ROOT="$(cd ../.. && pwd)"
 
-TRANSPORT="${AIMLESS_TRANSPORT:-yggdrasil}"
+TRANSPORT="${AIMLESS_TRANSPORT:-tailcat}"
 case "$TRANSPORT" in
     tailcat)   DAEMON=aimlessd-tailcat-linux-amd64 ;;
     yggdrasil) DAEMON=aimlessd-linux-amd64 ;;

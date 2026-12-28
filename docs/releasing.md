@@ -28,11 +28,18 @@ from. Tagging is still what produces the versioned image tags.
    Raise `MIN_DAEMON_BUILD` in `client/aimless/__init__.py` only when the daemon
    API changed incompatibly.
 2. **Build the artifacts**: `./deploy/package.sh` (needs Go on PATH). Produces the
-   pyz and *both* daemons, plus `dist/aimless-dist.tar.gz` (gitignored).
+   pyz and *both* daemons, plus the updater manifest `dist/LATEST` (the version
+   this tree publishes) and `dist/SHA256SUMS` (checksums of the three artifacts),
+   and `dist/aimless-dist.tar.gz` (gitignored).
 3. **Gate**: `python3 deploy/check_dist.py` must print OK. It compares every
    module in HEAD's pyz against HEAD's client source byte-for-byte, checks the
-   module sets match, and checks the version stamp in **both** daemons. Changed
-   code with an unchanged version number is caught; so is a stale tailcat binary.
+   module sets match, checks the version stamp in **both** daemons, and checks
+   `dist/SHA256SUMS` against the committed artifact bytes and `dist/LATEST`
+   against the source version. Changed code with an unchanged version number is
+   caught; so is a stale tailcat binary or a manifest that describes artifacts
+   that were never committed. The in-app updater verifies downloads against the
+   `SHA256SUMS` published at the release tag, so a wrong manifest here means
+   clients refuse a good release.
 4. **Test**: `cd daemon && go test ./...` and `go test -tags tailcat ./...`;
    `cd client && pytest tests`; `python3 deploy/smoke.py`,
    `deploy/smoke_tailcat.py`, `deploy/smoke_tailcat_room.py`.

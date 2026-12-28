@@ -36,6 +36,13 @@ DEFAULT_PREFS = {
     # with their attachment files. 0 keeps everything forever. Outgoing mail
     # that not every recipient has acked is never dropped, whatever its age.
     "history_days": 90,
+    # Update checking. Off by default: this is a privacy tool, and asking a third
+    # party for a release list on a timer tells it our address and when we are
+    # online. "start" checks once at startup; "6"/"12"/"24"/"48" also re-check on
+    # that interval. Nothing is ever installed without an explicit click.
+    "update_check": False,
+    "update_schedule": "start",
+    "update_last_checked": 0,
 }
 
 

@@ -19,6 +19,7 @@ toolchain that produced them. The version stamp plus the pyz content check is
 what catches the mistakes people actually make (forgetting to repackage).
 """
 import io
+import hashlib
 import os
 import re
 import subprocess
@@ -91,5 +92,30 @@ for artifact in DAEMON_ARTIFACTS:
     if f"aimlessd/{daemon_ver}".encode() not in blob:
         fail(f"{artifact} is not {daemon_ver} - rerun deploy/package.sh and commit")
 
+# The updater's manifest must describe exactly the artifacts committed beside it,
+# or a client would verify a download against the wrong checksum and either refuse
+# a good release or accept a bad one.
+sums_blob = head_blob("dist/SHA256SUMS").decode()
+sums = {}
+for line in sums_blob.splitlines():
+    parts = line.split()
+    if len(parts) == 2:
+        sums[parts[1]] = parts[0]
+expected_names = {os.path.basename(a) for a in DAEMON_ARTIFACTS} | {"aimless.pyz"}
+if set(sums) != expected_names:
+    fail(f"dist/SHA256SUMS lists {sorted(sums)}, want {sorted(expected_names)}"
+         " - rerun deploy/package.sh and commit")
+for artifact in DAEMON_ARTIFACTS + ("dist/aimless.pyz",):
+    name = os.path.basename(artifact)
+    digest = hashlib.sha256(head_blob(artifact)).hexdigest()
+    if sums[name] != digest:
+        fail(f"dist/SHA256SUMS has the wrong checksum for {name}"
+             " - rerun deploy/package.sh and commit")
+
+latest = head_blob("dist/LATEST").decode().strip()
+if latest != client_ver:
+    fail(f"dist/LATEST is {latest}, source is {client_ver} - rerun deploy/package.sh and commit")
+
 print(f"OK: dist artifacts match source (client {client_ver}, daemon {daemon_ver}; "
-      f"{len(packed)} modules byte-identical, both daemons stamped)")
+      f"{len(packed)} modules byte-identical, both daemons stamped, "
+      f"{len(sums)} checksums and LATEST verified)")

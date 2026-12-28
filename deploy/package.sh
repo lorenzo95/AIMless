@@ -126,5 +126,28 @@ subprocess.run([sys.executable, "-m", "zipapp", stage, "-o", os.path.join(out, "
 shutil.rmtree(stage)
 print("zipapp built")
 PYEOF
+
+# Release manifest for the in-app updater. LATEST names the version this tree
+# publishes (read from main, so it moves only when a release is committed);
+# SHA256SUMS lets a client verify what it downloaded before running it. Both are
+# generated here so they can never drift from the artifacts beside them.
+python3 - <<PYEOF
+import hashlib, os, re
+out = "$OUT"
+root = "$ROOT"
+src = open(os.path.join(root, "client", "aimless", "__init__.py")).read()
+version = re.search(r'__version__ = "([^"]+)"', src).group(1)
+names = ["$PYZ_ART", "$DAEMON_ART", "$TC_ART"]
+lines = []
+for name in sorted(names):
+    with open(os.path.join(out, name), "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    lines.append(f"{digest}  {name}")
+with open(os.path.join(out, "SHA256SUMS"), "w") as f:
+    f.write("\n".join(lines) + "\n")
+with open(os.path.join(out, "LATEST"), "w") as f:
+    f.write(version + "\n")
+print(f"manifest: LATEST={version}, {len(lines)} checksums")
+PYEOF
 echo "release artifacts: $OUT/$DAEMON_ART $OUT/$TC_ART $OUT/$PYZ_ART"
 echo "packaged: $OUT/aimless-dist.tar.gz"

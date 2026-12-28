@@ -26,6 +26,7 @@ from .views import ActivityView, ContactsView
 from .notify import play_notification_sound, sound_enabled
 from .prefs import load_prefs, pref, save_prefs
 from .relay import is_tailcat, net_label, paths_of, relay_tooltip, short_address
+from . import update as updatemod
 from .relayctl import restart_daemon
 from .store import Store
 from .theme import THEMES, THEME_ENTRIES
@@ -71,6 +72,7 @@ class AimlessWindow(Gtk.Window):
         menu_button = Gtk.MenuButton()
         menu_button.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
         header_bar.pack_end(menu_button)
+        self.menu_button = menu_button
 
         self.away_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.away_banner.set_border_width(8)
@@ -166,6 +168,11 @@ class AimlessWindow(Gtk.Window):
         prefs_item = Gtk.MenuItem(label="Preferences …")
         prefs_item.connect("activate", self.on_preferences)
         options_menu.append(prefs_item)
+        update_item = Gtk.MenuItem(label="Check for updates …")
+        self.update_item = update_item
+        update_item.connect("activate", self.on_update)
+        options_menu.append(update_item)
+        self.options_menu = options_menu
         options_menu.append(Gtk.SeparatorMenuItem())
         quit_item = Gtk.MenuItem(label="Close window")
         quit_item.connect("activate", lambda *_: self.close())
@@ -184,6 +191,10 @@ class AimlessWindow(Gtk.Window):
         self._status_busy = False
         self._request_open = False
         self._daemon_user_stopped = False
+        self._update_busy = False
+        self._update_available = ""    # version string when a newer release is known
+        self._update_error = ""
+        self._update_checked_this_run = False
         saved_away = self.prefs.get("away", "")
         if saved_away:
             self._apply_away_banner(saved_away)
@@ -197,6 +208,13 @@ class AimlessWindow(Gtk.Window):
         GLib.timeout_add_seconds(5, self.poll_status)
         GLib.timeout_add(1200, self._catchup_once)
         GLib.timeout_add(2500, self._catchup_attachments_once)
+        # Update checking is opt-in; when enabled it runs at startup and then on
+        # the chosen interval. An hour-granularity timer is plenty and costs
+        # nothing when the preference is off.
+        GLib.timeout_add_seconds(3600, self._maybe_check_updates)
+        # The first look is a one-shot: an idle source that returns True would
+        # re-fire on every iteration and starve anything pumping the main loop.
+        GLib.timeout_add_seconds(3, self._check_updates_once)
 
         def watch_all():
             for info in self.session.contacts().values():
@@ -469,6 +487,195 @@ class AimlessWindow(Gtk.Window):
 
         run_async(worker, on_done=done, on_error=fail)
         return True
+
+    # --- updates ---------------------------------------------------------
+
+    def _update_mode(self):
+        return updatemod.mode(self.supervisor)
+
+    def _refresh_update_ui(self):
+        """Tint the options menu and name the menu item for what clicking does.
+
+        The wording carries the deployment difference: a remote daemon cannot be
+        updated from here, and a container is updated by restarting it.
+        """
+        version = self._update_available
+        ctx = self.menu_button.get_style_context()
+        if version:
+            ctx.add_class("aimless-update-ready")
+        else:
+            ctx.remove_class("aimless-update-ready")
+        m = self._update_mode()
+        if m == "container":
+            label = "Update: restart the container …"
+        elif version and m == "remote":
+            label = f"Update GUI to {version} …"
+        elif version:
+            label = f"Update to {version} …"
+        else:
+            label = "Check for updates …"
+        self.update_item.set_label(label)
+        tip = None
+        if version:
+            tip = f"AIMless {version} is available (you have {client_version})."
+            if m == "remote":
+                tip += ("\nThe daemon runs on another host and must be updated there too,"
+                        " or the two may stop talking to each other.")
+        elif self._update_error:
+            tip = self._update_error
+        self.update_item.set_tooltip_text(tip)
+        self.menu_button.set_tooltip_text(tip)
+
+    def _maybe_check_updates(self):
+        """Timer/startup hook: only checks when the user opted in and it is due.
+
+        "On start" means once per run, tracked in memory: the persisted timestamp
+        would otherwise make it fire once ever, since a startup-only schedule is
+        never due again on a timer.
+        """
+        if not pref(self.prefs, "update_check"):
+            return True
+        hours = updatemod.schedule_hours(pref(self.prefs, "update_schedule"))
+        now = int(GLib.get_real_time() / 1000)
+        if hours == 0:
+            if self._update_checked_this_run:
+                return True
+        else:
+            last = int(self.prefs.get("update_last_checked") or 0)
+            if not updatemod.due(last, now, hours):
+                return True
+        self._update_checked_this_run = True
+        self.check_updates(quiet=True)
+        return True
+
+    def _check_updates_once(self):
+        self._maybe_check_updates()
+        return False
+
+    def check_updates(self, quiet=False):
+        """Ask the release list what is newest. Network only happens here."""
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self._update_error = ""
+
+        def worker():
+            return updatemod.latest_version()
+
+        def done(version):
+            self._update_busy = False
+            self.prefs["update_last_checked"] = int(GLib.get_real_time() / 1000)
+            save_prefs(self.prefs)
+            self._update_available = version if updatemod.is_newer(version) else ""
+            self._refresh_update_ui()
+            if not quiet:
+                if self._update_available:
+                    self.activity.log(f"update available: {version}")
+                else:
+                    self._info("You are up to date",
+                               f"AIMless {client_version} is the newest release.")
+
+        def fail(exc):
+            self._update_busy = False
+            self._update_error = str(exc)
+            self._refresh_update_ui()
+            if not quiet:
+                self._info("Could not check for updates", str(exc))
+
+        run_async(worker, on_done=done, on_error=fail)
+
+    def _info(self, title, body):
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.OK, text=title)
+        dlg.format_secondary_text(body)
+        dlg.run()
+        dlg.destroy()
+
+    def on_update(self, *_a):
+        m = self._update_mode()
+        if m == "container":
+            self._info("Update by restarting the container",
+                       "This AIMless runs in a container, which fetches its own client and"
+                       " daemon on start.\n\nRestart the container to pick up the newest"
+                       " release:\n\n  docker compose up -d --force-recreate\n\n"
+                       "Set AIMLESS_VERSION to a tag to pin a specific release.")
+            return
+        if not updatemod.supported_platform():
+            self._info("No build for this platform",
+                       "The published daemons are linux/amd64 only, so an in-app update"
+                       " is not offered here. Build from source instead.")
+            return
+        if not self._update_available:
+            self.check_updates()
+            return
+        self._confirm_update()
+
+    def _confirm_update(self):
+        version = self._update_available
+        m = self._update_mode()
+        wanted = updatemod.targets(self.supervisor)
+        names = "\n".join(f"  - {name}" for name, _dest in wanted)
+        if m == "remote":
+            body = (f"AIMless {version} is available.\n\n"
+                    f"This will replace the GUI only:\n{names}\n\n"
+                    "Your daemon runs on another host over SSH and cannot be updated from"
+                    " here. Update it there to the same version, or the client and daemon"
+                    " may stop understanding each other.\n\n"
+                    "Restart AIMless afterwards to run the new GUI.")
+        else:
+            body = (f"AIMless {version} is available.\n\n"
+                    f"This will replace:\n{names}\n\n"
+                    "Each download is checked against the release's published checksum"
+                    " before anything is replaced, and the current files are kept as"
+                    " .prev.\n\nThe daemon will be restarted, which briefly drops live"
+                    " connections. Restart AIMless afterwards to run the new GUI.")
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE,
+                                text=f"Update to {version}?")
+        dlg.format_secondary_text(body)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Update now", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            self._apply_update(version, wanted)
+
+    def _apply_update(self, version, wanted):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.activity.log(f"updating to {version} …")
+
+        def worker():
+            sums = updatemod.manifest(version)
+            staged = updatemod.stage(version, wanted, sums)
+            try:
+                updatemod.install(staged)
+            except Exception:
+                updatemod.cleanup(staged)
+                raise
+            return True
+
+        def done(_r):
+            self._update_busy = False
+            self._update_available = ""
+            self._refresh_update_ui()
+            self.activity.log(f"updated to {version}")
+            # The daemon binary on disk is new; the running process is not.
+            if self._update_mode() == "local" and self.supervisor is not None:
+                run_async(lambda: restart_daemon(self.supervisor))
+            self._info(f"Updated to {version}",
+                       "Restart AIMless to run the new version.\n\n"
+                       "The previous files were kept beside the new ones as .prev.")
+
+        def fail(exc):
+            self._update_busy = False
+            self.activity.log(f"update failed: {exc}")
+            self._info("Update failed", f"{exc}\n\nNothing was replaced.")
+
+        run_async(worker, on_done=done, on_error=fail)
 
     def _set_route_icon(self, name):
         try:
@@ -1230,7 +1437,9 @@ class AimlessWindow(Gtk.Window):
         if uibase.CURRENT_THEME == "system":
             self.apply_theme("system")
 
-    def on_preferences(self, *_):
+    def _build_preferences_dialog(self):
+        """The Preferences body. Split out of on_preferences so tests can inspect
+        the real widgets without entering the modal loop."""
         dlg = Gtk.Dialog(title="Preferences", transient_for=self, modal=True)
         dlg.add_button("Close", Gtk.ResponseType.CLOSE)
         dlg.set_default_size(440, -1)
@@ -1372,11 +1581,64 @@ class AimlessWindow(Gtk.Window):
             box.pack_start(env_note, False, False, 0)
 
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        # Updates: checking is opt-in because it phones a third party (GitHub) with
+        # our address and activity timing. Nothing is ever installed without a
+        # click; the schedule only controls how often we look.
+        update_switch = Gtk.Switch()
+        update_switch.set_active(bool(pref(self.prefs, "update_check")))
+        update_switch.set_valign(Gtk.Align.CENTER)
+
+        sched = Gtk.ComboBoxText()
+        for value, label in (("start", "On start"), ("6", "Every 6 hours"),
+                             ("12", "Every 12 hours"), ("24", "Every 24 hours"),
+                             ("48", "Every 48 hours")):
+            sched.append(value, label)
+        sched.set_active_id(pref(self.prefs, "update_schedule") or "start")
+        sched.set_sensitive(bool(pref(self.prefs, "update_check")))
+
+        def on_sched(w):
+            self.prefs["update_schedule"] = w.get_active_id() or "start"
+            save_prefs(self.prefs)
+        sched.connect("changed", on_sched)
+
+        def on_update_toggle(w, _p):
+            on = w.get_active()
+            self.prefs["update_check"] = on
+            save_prefs(self.prefs)
+            sched.set_sensitive(on)
+            if on:
+                # Look now rather than making the user wait for the timer.
+                self._maybe_check_updates()
+        update_switch.connect("notify::active", on_update_toggle)
+        row("Check for updates automatically", update_switch)
+        row("When to check", sched)
+        update_note = Gtk.Label(
+            label="Checking contacts the release server over the network. Downloads are"
+                  " verified against the release's published checksums, and nothing is"
+                  " installed without you clicking Update.")
+        update_note.set_xalign(0.0)
+        update_note.set_line_wrap(True)
+        update_note.get_style_context().add_class("muted")
+        box.pack_start(update_note, False, False, 0)
+        if updatemod.mode(self.supervisor) == "container":
+            cont_note = Gtk.Label(
+                label="This AIMless runs in a container, which fetches its own client and"
+                      " daemon on start, so in-app updates are not offered here.")
+            cont_note.set_xalign(0.0)
+            cont_note.set_line_wrap(True)
+            cont_note.get_style_context().add_class("muted")
+            box.pack_start(cont_note, False, False, 0)
+
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
         keys_btn = Gtk.Button(label="Keys & identity…")
         keys_btn.set_halign(Gtk.Align.START)
         keys_btn.connect("clicked", lambda *_: self.on_keys())
         box.pack_start(keys_btn, False, False, 0)
 
         box.show_all()
+        return dlg
+
+    def on_preferences(self, *_):
+        dlg = self._build_preferences_dialog()
         dlg.run()
         dlg.destroy()

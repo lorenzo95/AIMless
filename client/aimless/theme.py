@@ -282,6 +282,10 @@ menuitem:hover {{ background-color: {C['button_active']}; }}
 .aimless-log textview,
 .aimless-log textview text {{ background-color: {C['header']}; color: {C['log_text']}; }}
 
+/* An available update tints the options-menu icon. Symbolic icons take their
+   colour from CSS, so this needs no extra widget in the header bar. */
+.aimless-update-ready image {{ color: {C['online']}; }}
+.aimless-update-ready {{ color: {C['online']}; }}
 .aimless-away-banner {{
     background-color: mix({C['away_border']}, {C['bg']}, 0.45);
     border-top: 1px solid {C['away_border']};

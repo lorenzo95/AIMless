@@ -45,7 +45,7 @@ docker compose up -d
 ```bash
 deploy/package.sh          # build dist/ from the current branch first
 cd deploy/docker
-./build.sh                 # web desktop, yggdrasil
+./build.sh                 # web desktop, tailcat (the default transport)
 ```
 
 `build.sh` builds the image here (tagged `aimless-webtop:local`, never pulled
@@ -79,8 +79,8 @@ dialog (passphrase + confirm + screen name). Fill it in and you're set.
 
 | Value | Daemon fetched | State lives in |
 | --- | --- | --- |
-| `yggdrasil` (default) | `aimlessd-linux-amd64` | `aimless-data/daemon/` |
-| `tailcat` | `aimlessd-tailcat-linux-amd64` | `aimless-data/tailcat/daemon/` |
+| `tailcat` (default) | `aimlessd-tailcat-linux-amd64` | `aimless-data/tailcat/daemon/` |
+| `yggdrasil` | `aimlessd-linux-amd64` | `aimless-data/daemon/` |
 
 ```bash
 # web desktop over tailcat (e.g. against your own DERP relay)
@@ -109,23 +109,23 @@ No image rebuild - just fetch a newer client/daemon (and, when a new container
 release exists, pull the fresh image):
 
 ```bash
-# latest client+daemon on main, existing image
-AIMLESS_FETCH=always docker compose up -d --force-recreate
+# latest client+daemon for the pinned ref, existing image
+docker compose up -d --force-recreate
 
-# pull the newest published container, then latest artifacts
-docker compose pull && AIMLESS_FETCH=always docker compose up -d --force-recreate
+# pull the newest published container, then the latest artifacts
+docker compose pull && docker compose up -d --force-recreate
 
-# or pin to a specific git ref (branch / commit sha)
-AIMLESS_VERSION=v0.8.0 docker compose up -d --force-recreate
+# or pin a specific release tag (or branch / commit sha)
+AIMLESS_VERSION=v0.9.26 docker compose up -d --force-recreate
 ```
 
-`AIMLESS_FETCH=always` forces a re-fetch on the next start; otherwise the
-fetched artifacts are reused until the pinned `AIMLESS_VERSION` changes or you
-delete them (`rm aimless-data/bin/*`). Note that the marker stores the *ref
-name*: on the default `AIMLESS_VERSION=main` it matches forever, so a container
-that already started does **not** pick up new commits on `main` - use `always`,
-or pin a tag. The `AIMLESS_VERSION` env is the seam a future auto-updater can
-drive.
+`AIMLESS_FETCH` defaults to `always`: every start re-fetches the artifacts for
+the pinned `AIMLESS_VERSION`, so a restart is how a container picks up a new
+release (the in-app updater defers to this and says so). `missing` reuses what
+is cached until the ref changes, and `never` runs only what `build.sh` seeded,
+for offline or unmerged-branch use. The marker stores the *ref name*: on the
+default `AIMLESS_VERSION=main` it matches forever, which is why `always` is the
+default rather than marker-driven reuse.
 
 The full release ritual (version bumps, `package.sh`, the `check_dist.py` gate,
 tagging, what GHCR publishes, how to verify) is in

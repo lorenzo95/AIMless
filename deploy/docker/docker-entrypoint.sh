@@ -9,12 +9,18 @@ mkdir -p /data/logs /data/daemon /data/bin
 
 VERSION="${AIMLESS_VERSION:-main}"
 BASE="https://raw.githubusercontent.com/lorenzo95/Aimless/$VERSION/dist"
+# Re-fetch on every start by default, so a restarted container tracks its ref
+# instead of silently running whatever was cached in /data/bin.
+FETCH="${AIMLESS_FETCH:-always}"
+# Mark the container so the in-app updater defers to this script rather than
+# replacing artifacts the next start would overwrite anyway.
+export AIMLESS_CONTAINER=1
 
 fetch() {
     target="$1"
     url="$2"
     marker="$target.version"
-    if [ "$AIMLESS_FETCH" = "never" ]; then
+    if [ "$FETCH" = "never" ]; then
         # Local-build / offline mode: run what is already in /data/bin (build.sh
         # seeds it from the working tree's dist/) and never download.
         if [ ! -f "$target" ]; then
@@ -23,7 +29,7 @@ fetch() {
         fi
         return 0
     fi
-    if [ "$AIMLESS_FETCH" = "always" ] \
+    if [ "$FETCH" = "always" ] \
        || [ ! -f "$target" ] \
        || [ ! -f "$marker" ] \
        || [ "$(cat "$marker" 2>/dev/null)" != "$VERSION" ]; then
@@ -50,7 +56,7 @@ fetch() {
 # Transport selection (Model A): one daemon binary per transport, each with its
 # own AIMLESS_HOME so keys, contacts and addresses never mix. Yggdrasil keeps
 # the historical /data layout; tailcat lives under /data/tailcat.
-case "${AIMLESS_TRANSPORT:-yggdrasil}" in
+case "${AIMLESS_TRANSPORT:-tailcat}" in
     tailcat)
         DAEMON_ARTIFACT=aimlessd-tailcat-linux-amd64
         export AIMLESS_HOME=/data/tailcat
@@ -83,7 +89,7 @@ if [ "$AIMLESS_MODE" = "daemon" ]; then
     case "$UID_RUN" in ""|0) UID_RUN=1000 ;; esac
     case "$GID_RUN" in ""|0) GID_RUN=1000 ;; esac
     chown -R "$UID_RUN:$GID_RUN" /data
-    echo "starting $DAEMON_ARTIFACT (daemon-only, transport=${AIMLESS_TRANSPORT:-yggdrasil}) as $UID_RUN:$GID_RUN"
+    echo "starting $DAEMON_ARTIFACT (daemon-only, transport=${AIMLESS_TRANSPORT:-tailcat}) as $UID_RUN:$GID_RUN"
     exec su-exec "$UID_RUN:$GID_RUN" "$DAEMON_BIN" -datadir "$AIMLESS_HOME/daemon"
 fi
 

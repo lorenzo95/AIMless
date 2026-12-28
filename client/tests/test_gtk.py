@@ -3613,3 +3613,136 @@ def test_gui_thread_header_names_the_path(gtk_app):
 
     win.messages.set_paths({b_node: {"kind": "pending"}})
     assert "relayed" not in header.get_text()
+
+
+# --- in-app updates ---------------------------------------------------------
+
+def test_gui_update_menu_item_and_indicator(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    from aimless import update as updatemod
+
+    # The options menu offers the update entry, and it names the plain action
+    # while nothing is known.
+    labels = [i.get_label() for i in win.options_menu.get_children()
+              if isinstance(i, Gtk.MenuItem)]
+    assert "Check for updates …" in labels
+    ctx = win.menu_button.get_style_context()
+    assert not ctx.has_class("aimless-update-ready")
+
+    # A known newer release renames the item and tints the menu button.
+    win._update_available = "9.9.9"
+    win._refresh_update_ui()
+    assert win.update_item.get_label() == "Update to 9.9.9 …"
+    assert ctx.has_class("aimless-update-ready")
+    assert "9.9.9" in (win.update_item.get_tooltip_text() or "")
+
+    # Remote: the daemon is elsewhere, so the wording must not promise it.
+    monkeypatch.setattr(updatemod, "mode", lambda sup=None: "remote")
+    win._refresh_update_ui()
+    assert win.update_item.get_label() == "Update GUI to 9.9.9 …"
+    assert "another host" in (win.update_item.get_tooltip_text() or "")
+
+    # Container: nothing is replaced in-app; the answer is a restart.
+    monkeypatch.setattr(updatemod, "mode", lambda sup=None: "container")
+    win._refresh_update_ui()
+    assert win.update_item.get_label() == "Update: restart the container …"
+
+    # Back to local and nothing available: the tint goes away with the news.
+    monkeypatch.setattr(updatemod, "mode", lambda sup=None: "local")
+    win._update_available = ""
+    win._refresh_update_ui()
+    assert win.update_item.get_label() == "Check for updates …"
+    assert not ctx.has_class("aimless-update-ready")
+
+
+def test_gui_update_check_respects_the_preference(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    from aimless import update as updatemod
+
+    calls = []
+    monkeypatch.setattr(updatemod, "latest_version",
+                        lambda timeout=None: calls.append(1) or "9.9.9")
+
+    # Off by default: the timer must not touch the network.
+    win.prefs["update_check"] = False
+    win._maybe_check_updates()
+    assert calls == []
+
+    # On, "on start", already looked this run: one check per run, not per tick.
+    win.prefs["update_check"] = True
+    win.prefs["update_schedule"] = "start"
+    win._update_checked_this_run = True
+    win._maybe_check_updates()
+    assert calls == []
+
+    # On and not yet looked: it checks.
+    win._update_checked_this_run = False
+    win._maybe_check_updates()
+    pump(1.0)
+    assert calls == [1]
+    assert win._update_checked_this_run
+    assert win.prefs.get("update_last_checked")
+
+    # An interval schedule is honoured from the persisted timestamp instead.
+    calls.clear()
+    win.prefs["update_schedule"] = "24"
+    win._maybe_check_updates()
+    pump(1.0)
+    assert calls == []   # checked moments ago, so not due for 24h
+
+
+def test_gui_update_preferences_rows(gtk_app, monkeypatch):
+    """The real Preferences dialog carries the opt-in switch and the schedule,
+    and the switch gates the schedule control."""
+    win = gtk_app["win"]
+    from aimless import update as updatemod
+    # Toggling the switch triggers a check; never let a test phone the network.
+    monkeypatch.setattr(updatemod, "latest_version", lambda timeout=None: "0.0.1")
+    dlg = win._build_preferences_dialog()
+    try:
+        widgets = []
+
+        def collect(w):
+            widgets.append(w)
+            if isinstance(w, Gtk.Container):
+                for ch in w.get_children():
+                    collect(ch)
+        collect(dlg.get_content_area())
+
+        labels = [w.get_label() for w in widgets if isinstance(w, Gtk.Label)]
+
+        # The update rows exist alongside the existing preferences.
+        assert "Check for updates automatically" in labels
+        assert "When to check" in labels
+        assert any("release server" in (w.get_label() or "") for w in widgets
+                   if isinstance(w, Gtk.Label))
+
+        # Off by default: the switch reads the preference, and the schedule is
+        # inert until the user opts in.
+        update_switch = None
+        for row in widgets:
+            if isinstance(row, Gtk.Box):
+                kids = row.get_children()
+                if kids and isinstance(kids[0], Gtk.Label) \
+                        and kids[0].get_label() == "Check for updates automatically":
+                    update_switch = kids[-1]
+        assert isinstance(update_switch, Gtk.Switch)
+        assert update_switch.get_active() is False
+        sched = None
+        for row in widgets:
+            if isinstance(row, Gtk.Box):
+                kids = row.get_children()
+                if kids and isinstance(kids[0], Gtk.Label) \
+                        and kids[0].get_label() == "When to check":
+                    sched = kids[-1]
+        assert isinstance(sched, Gtk.ComboBoxText)
+        assert sched.get_sensitive() is False
+        assert sched.get_active_id() == "start"
+
+        # Opting in enables the schedule and looks for a release right away.
+        update_switch.set_active(True)
+        assert sched.get_sensitive() is True
+        assert win.prefs.get("update_check") is True
+        assert win.prefs.get("update_last_checked") or win._update_busy
+    finally:
+        dlg.destroy()
