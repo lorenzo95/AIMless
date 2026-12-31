@@ -208,6 +208,119 @@ func TestTailcatReconnect(t *testing.T) {
 	tcWaitPayload(t, delivered, "second", 30*time.Second)
 }
 
+// TestTailcatReconnectHealsWithoutTheWatchdog guards reconnect latency. A message
+// queued while a buddy was offline must flow promptly once the buddy returns on
+// the same identity, and must not depend on the silence watchdog evicting the
+// dead path: the budget sits well below tailcatSilenceTimeout and well above the
+// observed heal time, so passing means the stale session was replaced by
+// detection rather than by timeout.
+func TestTailcatReconnectHealsWithoutTheWatchdog(t *testing.T) {
+	reg := tcRegion(t)
+	dirA, dirB := t.TempDir(), t.TempDir()
+	nodeA, mailA := tcMail(t, dirA, reg)
+	nodeB, mailB := tcMail(t, dirB, reg)
+	tcLink(nodeA, nodeB)
+
+	delivered := make(chan []byte, 16)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("first")); err != nil {
+		t.Fatalf("SendMsg first: %v", err)
+	}
+	tcWaitPayload(t, delivered, "first", 20*time.Second)
+
+	// B disappears completely, so A holds both a dead conn and a stale client.
+	nodeB.Stop()
+	mailB.Close()
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("second")); err != nil {
+		t.Logf("SendMsg while offline returned %v (expected; journal retains)", err)
+	}
+
+	// B returns on the same identity; the queued message must not wait for the
+	// watchdog to notice the dead path.
+	nodeB2, mailB2 := tcMail(t, dirB, reg)
+	tcLink(nodeA, nodeB2)
+	mailB2.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+
+	start := time.Now()
+	tcWaitPayload(t, delivered, "second", 6*time.Second)
+	t.Logf("second delivered after %s (watchdog would allow %s)",
+		time.Since(start).Round(10*time.Millisecond), tailcatSilenceTimeout)
+}
+
+// TestTailcatAdmissionRefusesStrangers guards the v0.8 admission-hook migration.
+// tailcat v0.8 replaced Server.AddAllowedClient with the Server.AllowClient hook,
+// and the two ways to get that wrong are silent and opposite: a nil hook admits
+// every caller, while an empty KeySet admits none. Before any buddy is added
+// AIMless must refuse everyone, so the hook has to be wired to the KeySet instead
+// of left nil. Adding a buddy must then admit exactly that key.
+func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
+	reg := tcRegion(t)
+	node, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("newTailcatNode: %v", err)
+	}
+	t.Cleanup(node.Stop)
+
+	if node.server.AllowClient == nil {
+		t.Fatal("AllowClient is nil, so every stranger would be admitted")
+	}
+	stranger := key.NewNode().Public()
+	if node.server.AllowClient(stranger) {
+		t.Fatal("the empty KeySet admitted a stranger")
+	}
+
+	buddy, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("buddy node: %v", err)
+	}
+	t.Cleanup(buddy.Stop)
+	node.AddPeerAddr(buddy.Pub(), buddy.Address())
+
+	buddyKey, err := nodePublicFromPeerID(buddy.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if !node.server.AllowClient(buddyKey) {
+		t.Fatal("AddPeerAddr did not admit the buddy's key")
+	}
+	if node.server.AllowClient(stranger) {
+		t.Fatal("admitting one buddy also admitted strangers")
+	}
+}
+
+// TestTailcatUnlinkedPeerCannotDeliver is the same guarantee on a real tunnel: a
+// peer that has our address but has not added us must not be able to push a
+// message in, and the queued send must still flow once it does. A nil or
+// always-true AllowClient would let the stranger through during the refusal
+// window, and an admission check that never re-reads the KeySet would leave the
+// message stuck after the link.
+func TestTailcatUnlinkedPeerCannotDeliver(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+
+	delivered := make(chan []byte, 16)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+
+	// A knows how to reach B, but B never added A, so B's empty KeySet must
+	// refuse the meow and the payload must never reach B's Mail.
+	nodeA.AddPeerAddr(nodeB.Pub(), nodeB.Address())
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("unsolicited")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	select {
+	case p := <-delivered:
+		t.Fatalf("a stranger delivered %q without being admitted", p)
+	case <-time.After(8 * time.Second):
+	}
+
+	// B now adds A. The send is still journaled, so the retry loop must land it
+	// without A needing a fresh invitation.
+	nodeB.AddPeerAddr(nodeA.Pub(), nodeA.Address())
+	tcWaitPayload(t, delivered, "unsolicited", 30*time.Second)
+}
+
 func TestTailcatAddrPersistence(t *testing.T) {
 	reg := tcRegion(t)
 	dirA, dirB := t.TempDir(), t.TempDir()

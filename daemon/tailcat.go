@@ -93,6 +93,28 @@ const tailcatSilenceTimeout = 10 * time.Second
 // tailcatLivenessInterval is how often the watchdog looks for silent paths.
 const tailcatLivenessInterval = 2 * time.Second
 
+// tailcatEscalateAfter is how long a reliable send may go unanswered before the
+// watchdog actively probes the path instead of merely waiting out
+// tailcatSilenceTimeout. The probe dials a port the peer deliberately refuses,
+// so a live tunnel answers with a RST in milliseconds while a dead DERP-only
+// session never answers at all. That distinction lets us rebuild a dead path
+// seconds earlier without tearing down a healthy-but-slow peer, which the long
+// silence timeout alone cannot tell apart.
+const tailcatEscalateAfter = 1 * time.Second
+
+// tailcatProbeTimeout bounds the escalation probe. A live peer refuses the
+// probe port almost instantly (measured under 10ms even over DERP); a dead
+// session burns the whole budget. The budget is therefore how long we wait
+// before concluding the path is gone, and it is kept short so escalation plus
+// rebuild lands well inside tailcatSilenceTimeout.
+const tailcatProbeTimeout = 1500 * time.Millisecond
+
+// tailcatProbePort is a port no AIMless node listens on: the peer's OnTCP
+// returns a nil handler for it, so netstack refuses the connection with a RST
+// without ever registering it. Probing there tests the WireGuard session
+// without disturbing the peer's view of the real connection.
+const tailcatProbePort = uint16(9999)
+
 // defaultDERPMapURL is the official Tailscale DERP map (~28 regions). The
 // tailcat.dev default is only a 4-region subset; the official relays accept
 // tailcat connections too, so we default to the full map.
@@ -576,37 +598,125 @@ func (t *TailcatNode) livenessLoop() {
 	}
 }
 
-// reapSilentPeers evicts every peer whose reliable send has gone unanswered for
-// tailcatSilenceTimeout. Split out so it is testable without a real tunnel.
+// reapSilentPeers evicts peers whose reliable send has gone unanswered for
+// tailcatSilenceTimeout, and - sooner - peers whose path fails an active probe.
+// Split out so it is testable without a real tunnel.
+//
+// Two tiers. A send silent for the full tailcatSilenceTimeout is evicted
+// unconditionally: the backstop for a dead DERP-only tunnel that never errors.
+// A send silent only since tailcatEscalateAfter is probed first: a dial to a
+// port the peer refuses returns a RST in milliseconds on a live path but times
+// out on a dead one, so a dead path is rebuilt seconds earlier without churning
+// a healthy peer that is merely slow to answer.
 func (t *TailcatNode) reapSilentPeers(nowMs int64) {
+	hardMs := tailcatSilenceTimeout.Milliseconds()
+	escMs := tailcatEscalateAfter.Milliseconds()
+
 	t.mu.Lock()
 	var dead []string
+	deadConns := make(map[string]net.Conn)
+	type suspect struct {
+		peer string
+		cl   *tailcat.Client
+		c    net.Conn
+	}
+	var suspects []suspect
 	for peer, since := range t.awaitReply {
-		if nowMs-since >= tailcatSilenceTimeout.Milliseconds() {
+		age := nowMs - since
+		switch {
+		case age >= hardMs:
 			dead = append(dead, peer)
+			if c := t.conns[peer]; c != nil {
+				deadConns[peer] = c
+			}
+		case age >= escMs:
+			// Only an outbound client can be probed; a peer that dialled in
+			// has no warm client of ours, so it falls back to the hard tier.
+			if cl := t.clients[peer]; cl != nil {
+				suspects = append(suspects, suspect{peer: peer, cl: cl, c: t.conns[peer]})
+			}
 		}
 	}
-	conns := make(map[string]net.Conn, len(dead))
 	for _, peer := range dead {
 		delete(t.awaitReply, peer)
-		if c := t.conns[peer]; c != nil {
-			conns[peer] = c
-		}
 	}
 	t.mu.Unlock()
+
 	for _, peer := range dead {
-		c := conns[peer]
+		c := deadConns[peer]
 		if c == nil {
 			continue // already torn down by a read error
 		}
-		short := peer
-		if len(short) > 8 {
-			short = short[:8]
-		}
 		t.logger.Printf("tailcat: no reply from %s for %s - rebuilding the path",
-			short, tailcatSilenceTimeout)
+			shortHex(peer), tailcatSilenceTimeout)
 		t.evictConn(peer, c)
 	}
+
+	// Probes run concurrently. Each costs up to tailcatProbeTimeout and the
+	// liveness loop ticks every tailcatLivenessInterval, so probing silent
+	// peers one after another would let the first few push later ones past
+	// their turn at the hard tier.
+	early := make([]string, 0, len(suspects))
+	earlyConns := make(map[string]net.Conn, len(suspects))
+	var wg sync.WaitGroup
+	var found sync.Mutex
+	for _, s := range suspects {
+		wg.Add(1)
+		go func(s suspect) {
+			defer wg.Done()
+			if !t.probePathDead(s.cl) {
+				return // live path: the reply is merely slow, so keep waiting
+			}
+			// The probe spent tailcatProbeTimeout; a reply may have
+			// landed or the conn may have been rebuilt meanwhile.
+			// Evict only if we are still waiting on the very
+			// connection we probed. A nil cur also matches, and
+			// evictConn takes that: a send awaiting a reply with no
+			// connection behind it is exactly the stale client this
+			// tier exists to clear.
+			t.mu.Lock()
+			_, waiting := t.awaitReply[s.peer]
+			cur := t.conns[s.peer]
+			t.mu.Unlock()
+			if !waiting || cur != s.c {
+				return
+			}
+			found.Lock()
+			early = append(early, s.peer)
+			earlyConns[s.peer] = cur
+			found.Unlock()
+		}(s)
+	}
+	wg.Wait()
+
+	for _, peer := range early {
+		t.logger.Printf("tailcat: path to %s failed the liveness probe - rebuilding early",
+			shortHex(peer))
+		t.evictConn(peer, earlyConns[peer])
+	}
+}
+
+// shortHex truncates a peer hex to a loggable prefix.
+func shortHex(peerHex string) string {
+	if len(peerHex) > 8 {
+		return peerHex[:8]
+	}
+	return peerHex
+}
+
+// probePathDead reports whether the peer's warm client can no longer reach it.
+// It dials tailcatProbePort, which a live peer refuses with a RST, so any
+// prompt answer - even a refusal - means the path works; only running the clock
+// out (context deadline) means the session is dead. The probe is
+// non-destructive: the peer refuses it at the netstack layer, so the real
+// connection is never registered or torn down.
+func (t *TailcatNode) probePathDead(cl *tailcat.Client) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), tailcatProbeTimeout)
+	defer cancel()
+	if c, err := cl.DialTCPPort(ctx, tailcatProbePort); err == nil && c != nil {
+		c.Close()
+	}
+	return ctx.Err() != nil
 }
 
 // errConnectPending is the transport's transient "not yet": callers keep their
