@@ -12,7 +12,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, tailcat-transport]
+    branches: [main, tailcat-transport, tailcat-0.8-pq]
   workflow_dispatch: {}
 
 concurrency:
