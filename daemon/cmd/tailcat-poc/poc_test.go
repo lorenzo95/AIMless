@@ -71,12 +71,26 @@ func readFrame(r io.Reader) ([]byte, error) {
 	return buf, nil
 }
 
+// spikeServer keeps the spike's admission helper working across the tailcat
+// v0.8 API change: Server.AddAllowedClient was replaced by the AllowClient
+// hook plus tailcat.KeySet. Embedding promotes every real Server method, so
+// the spike's calls and assertions are unchanged; only where the allowed keys
+// live has moved. The hook is installed before Start, and an empty set admits
+// nobody (a nil hook would admit everybody).
+type spikeServer struct {
+	*tailcat.Server
+	allow tailcat.KeySet
+}
+
+func (s *spikeServer) AddAllowedClient(k key.NodePublic) { s.allow.Add(k) }
+
 // echoServer starts a tailcat.Server whose OnTCP handler echoes framed payloads
 // and records the authenticated peer key of the last connection.
-func echoServer(t testing.TB, reg *tailcfg.DERPRegion, priv key.NodePrivate, psk tailcat.PresharedKey) (*tailcat.Server, *peerCapture) {
+func echoServer(t testing.TB, reg *tailcfg.DERPRegion, priv key.NodePrivate, psk tailcat.PresharedKey) (*spikeServer, *peerCapture) {
 	t.Helper()
 	cap := &peerCapture{}
-	s := &tailcat.Server{Key: priv, PresharedKey: psk, Logf: mkLogger(t, "server"), Region: reg}
+	s := &spikeServer{Server: &tailcat.Server{Key: priv, PresharedKey: psk, Logf: mkLogger(t, "server"), Region: reg}}
+	s.AllowClient = s.allow.Contains
 	s.OnTCP = func(port uint16) func(net.Conn) {
 		if port != pocPort {
 			return nil

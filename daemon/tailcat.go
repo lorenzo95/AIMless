@@ -130,10 +130,16 @@ type tailcatKeyset struct {
 }
 
 type TailcatNode struct {
-	datadir        string
-	priv           key.NodePrivate
-	psk            tailcat.PresharedKey
-	server         *tailcat.Server
+	datadir string
+	priv    key.NodePrivate
+	psk     tailcat.PresharedKey
+	server  *tailcat.Server
+	// allowed is the set of node keys admitted to dial our server. tailcat v0.8
+	// replaced Server.AddAllowedClient with the AllowClient hook, so the set
+	// lives here and the hook reads it. The hook must be non-nil: a nil
+	// AllowClient admits everybody, while an empty set admits nobody, which is
+	// what we want before any buddy is added.
+	allowed        tailcat.KeySet
 	logger         *aimlessLogger
 	relay          RelayConfig
 	derpMapURL     string
@@ -246,6 +252,7 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 func (t *TailcatNode) startServer(region *tailcfg.DERPRegion, regionID int, derpMapURL string) error {
 	logf := func(format string, args ...any) { t.logger.Printf(format, args...) }
 	t.server = &tailcat.Server{
+		AllowClient:  t.allowed.Contains,
 		Key:          t.serverKey(),
 		PresharedKey: t.psk,
 		Region:       region,
@@ -411,7 +418,7 @@ func (t *TailcatNode) AddPeerAddr(id PeerID, addr string) {
 	t.addrs[peerHex] = addr
 	t.mu.Unlock()
 	if np, err := nodePublicFromPeerID(id); err == nil {
-		t.server.AddAllowedClient(np)
+		t.allowed.Add(np)
 	}
 }
 
