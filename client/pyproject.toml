@@ -1,6 +1,6 @@
 [project]
 name = "aimless-client"
-version = "0.9.26"
+version = "0.9.27"
 description = "aimless - serverless, end-to-end-encrypted chat over tailcat or Yggdrasil"
 requires-python = ">=3.10"
 dependencies = ["pynacl>=1.5"]
