@@ -28,7 +28,8 @@ from .prefs import load_prefs, pref, save_prefs
 from .relay import is_tailcat, net_label, paths_of, relay_tooltip, short_address
 from . import update as updatemod
 from .relayctl import restart_daemon
-from .store import Store
+from .store import ROOM_JOINED, ROOM_JOINED_BUDDIES, ROOM_REFUSED, Store
+
 from .theme import THEMES, THEME_ENTRIES
 from .uibase import (APP_NAME, C, STATUS_REASSERT_SECONDS, _add_contact_from_roster,
                      _self_state, attachments_dir, clamp_to_workarea, contacts_path,
@@ -238,24 +239,35 @@ class AimlessWindow(Gtk.Window):
             pass
 
     def _ask_request(self, req):
-        is_room = bool(req.get("conv"))
-        if is_room:
-            others = [m.get("screen") or m["node"][:8] for m in req.get("members", [])
-                      if m["node"] != self.session.self_node]
-            text = f"{req['screen']} invited you to a conversation with {', '.join(others)}"
-        else:
-            text = f"{req['screen']} wants to chat with you"
+        # Keyed on the roster rather than on conv: a plain DM request carries a conv
+        # too (the sender's own node), and asking the user to join a conversation with
+        # nobody in it is what that produced.
+        others = [m for m in (req.get("members") or [])
+                  if m.get("node") and m["node"] != self.session.self_node]
         dlg = Gtk.MessageDialog(transient_for=self, modal=True,
                                 message_type=Gtk.MessageType.QUESTION,
-                                buttons=Gtk.ButtonsType.NONE, text=text)
-        dlg.format_secondary_text((req.get("text") or "")[:300])
-        dlg.add_buttons("Deny", Gtk.ResponseType.REJECT,
-                        "Accept", Gtk.ResponseType.ACCEPT,
-                        "Block", Gtk.ResponseType.NO)
-        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+                                buttons=Gtk.ButtonsType.NONE)
+        if others:
+            names = ", ".join(m.get("screen") or m["node"][:8] for m in others)
+            dlg.set_text(f"{req['screen']} invited you to a conversation")
+            dlg.format_secondary_text(
+                f"Joining lets these people reach you:\n  {names}\n\n"
+                + (req.get("text") or "")[:300])
+            dlg.add_buttons("Don't join", Gtk.ResponseType.REJECT,
+                            "Join, buddies only", Gtk.ResponseType.YES,
+                            "Add & join", Gtk.ResponseType.ACCEPT)
+            dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+        else:
+            dlg.set_text(f"{req['screen']} wants to chat with you")
+            dlg.format_secondary_text((req.get("text") or "")[:300])
+            dlg.add_buttons("Deny", Gtk.ResponseType.REJECT,
+                            "Accept", Gtk.ResponseType.ACCEPT,
+                            "Block", Gtk.ResponseType.NO)
+            dlg.set_default_response(Gtk.ResponseType.ACCEPT)
         resp = dlg.run()
         dlg.destroy()
         return resp
+
 
     def daemon_block_set(self, node, blocked, on_done=None):
         """Best-effort daemon-side block/unblock (fire-and-forget). Against a
@@ -301,27 +313,28 @@ class AimlessWindow(Gtk.Window):
             choice = self._ask_request(req)
         finally:
             self._request_open = False
+        roster = [m for m in (req.get("members") or [])
+                  if m.get("node") and m["node"] != self.session.self_node]
+        conv = req.get("conv") or req["node"]
         if choice == Gtk.ResponseType.ACCEPT:
             petname = _add_contact_from_roster(req["node"], req["pubkey"], req.get("screen"), req.get("addr", ""))
             self.session.cache.unmute(req["node"])
             self.daemon_block_set(req["node"], blocked=False)
-            conv = req.get("conv") or req["node"]
             members = {m["node"]: {"node": m["node"], "pubkey": m["pubkey"],
                                    "screen": m.get("screen", ""), "addr": m.get("addr", "")}
-                       for m in (req.get("members") or [])}
+                       for m in roster}
             if members:
-                # The user accepted this request, so this roster is approved.
-                # store.ensure_room never replaces the roster of a
-                # conversation that already exists, so a request cannot
-                # hijack a room we are in.
-                self.session.cache.ensure_room(req["conv"], members)
-                # Accepting is the consent the deferred admission was waiting for.
-                # A roster we have not agreed to is never admitted on receive, so
-                # this is the only place the other members get registered: without
-                # it a room accepted from an invitation would stay unreachable for
-                # every non-buddy in it.
+                # "Add & join" is the consent the deferred admission was waiting for,
+                # and the button says what it does: every name in the list becomes a
+                # buddy. The state is set before registering so the gate the receive
+                # path consults already sees a joined room. ensure_room never replaces
+                # an existing roster, so a request cannot hijack a room we are in.
+                for m in roster:
+                    _add_contact_from_roster(m["node"], m.get("pubkey"),
+                                             m.get("screen"), m.get("addr", ""))
+                self.session.cache.ensure_room(conv, members)
+                self.session.cache.set_room_state(conv, ROOM_JOINED)
                 run_async(lambda: self.session.client.register_room_members(list(members.values())))
-
             self.session.cache.add_recv(conv, req["node"],
                                         req.get("seq", 0), req.get("ts", 0), req.get("text", ""))
             self.contacts.refresh()
@@ -330,6 +343,14 @@ class AimlessWindow(Gtk.Window):
             # is already open, otherwise it only appears after switching threads.
             self.messages.refresh_conversation(conv)
             self.activity.log(f"added {petname}")
+        elif choice == Gtk.ResponseType.YES:
+            # Join the room without widening who can reach us. The conversation
+            # appears and works among existing buddies; the strangers named in the
+            # roster stay unreachable until the user adds them, which needs no new
+            # invite because their dial addresses are already in that roster.
+            if roster:
+                self.session.cache.set_room_state(conv, ROOM_JOINED_BUDDIES)
+                self.activity.log(f"joined the room, buddies only ({len(roster)} listed)")
         elif choice == Gtk.ResponseType.NO:
             self.session.cache.mute(req["node"])
             self.session.cache.set_blocked_screen(req["node"], req.get("screen") or req["node"][:8])
@@ -337,14 +358,28 @@ class AimlessWindow(Gtk.Window):
             self.activity.log(f"blocked {req.get('screen') or req['node'][:8]}")
         else:
             # Deny used to be a line in the activity log. The peer stayed able to
-            # reach us, because reachability had been granted when the roster
-            # arrived and nothing here took it back, so "stays a stranger" was not
-            # true. Withdrawing admission is what makes it true - and deliberately
-            # not a block, so a genuine later invite restores them with no unblocking
-            # step. On Yggdrasil the transport cannot enforce reachability, so there
-            # this only removes them from the registry.
-            self.daemon_forget(req["node"])
-            self.activity.log(f"denied {req.get('screen') or req['node'][:8]}")
+            # reach us, because reachability had been granted when the roster arrived
+            # and nothing here took it back, so "stays a stranger" was not true.
+            # Withdrawing admission is what makes it true - and deliberately not a
+            # block, so a genuine later invite restores them with no unblocking step.
+            buddies = {info.get("node") for info in self.session.contacts().values()}
+            if roster:
+                # Refusing the room is not refusing someone who is already a buddy, so
+                # only the peers this roster would newly introduce are revoked -
+                # forgetting a buddy would delete their dial address over a room the
+                # user merely declined. The room is marked refused rather than left
+                # invited, because prompting on every further message would turn a
+                # refusal into a modal loop.
+                self.session.cache.set_room_state(conv, ROOM_REFUSED)
+                for m in roster + [{"node": req["node"]}]:
+                    if m["node"] and m["node"] not in buddies:
+                        self.daemon_forget(m["node"])
+                self.activity.log(f"declined {req.get('screen') or req['node'][:8]}'s room")
+            else:
+                if req["node"] not in buddies:
+                    self.daemon_forget(req["node"])
+                self.activity.log(f"denied {req.get('screen') or req['node'][:8]}")
+
 
         GLib.idle_add(self.surface_pending_requests)
         return GLib.SOURCE_REMOVE

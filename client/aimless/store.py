@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     members    BLOB,                       -- encrypted roster JSON
     muted      INTEGER NOT NULL DEFAULT 0,
     hidden     INTEGER NOT NULL DEFAULT 0,
+    room_state INTEGER NOT NULL DEFAULT 1,  -- rooms only: see ROOM_* consent states
     created    INTEGER NOT NULL DEFAULT 0  -- when the conversation was opened
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -88,6 +89,16 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_msg ON deliveries(msg_id);
 """
 
 
+# Room consent states. A room id is the hash of its member set, so the roster an
+# inbound message carries is also the exact set that becomes reachable if the user
+# says yes. That makes joining, not receiving, the moment consent matters.
+ROOM_INVITED = 0          # we have seen the roster; the user has not answered
+ROOM_JOINED = 1           # joined: the roster may be admitted
+ROOM_REFUSED = 2          # declined: never listed, never admitted, never re-asked
+ROOM_JOINED_BUDDIES = 3   # joined, but only existing buddies can reach us
+
+
+
 class Store:
     def __init__(self, path: str, passphrase: str):
         self.path = path
@@ -113,6 +124,16 @@ class Store:
             self.conn.commit()
         except sqlite3.OperationalError:
             pass
+        try:
+            # Rooms predate the consent column, so they come in as joined: a
+            # default of invited would silently lock everyone out of rooms they
+            # are already in the moment this build starts.
+            self.conn.execute(
+                "ALTER TABLE conversations ADD COLUMN room_state INTEGER NOT NULL DEFAULT 1")
+            self.conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
         salt = self._salt()
         self.box = nacl.secret.SecretBox(crypto.kdf_key(passphrase, salt))
 
@@ -167,7 +188,8 @@ class Store:
             "VALUES(?, ?, ?, 0, 0, ?)",
             (conv, 1 if dm else 0, self._enc("{}"), created or int(time.time() * 1000)))
 
-    def ensure_room(self, conv: str, members: dict, created: int = 0) -> None:
+    def ensure_room(self, conv: str, members: dict, created: int = 0,
+                    state: int = ROOM_JOINED) -> None:
         """Create a room conversation.
 
         An existing roster is never overwritten. The roster decides who our
@@ -182,14 +204,23 @@ class Store:
         messages yet, and without a timestamp the sidebar would drop it at the
         bottom of the list - a group chat you just created should come
         first, not last.
+
+        ``state`` is the consent state. It defaults to ROOM_JOINED because whoever
+        creates a room has plainly agreed to it; the inbound path passes
+        ROOM_INVITED, so a peer cannot enroll us in a room just by sending a
+        message. The state is never changed on conflict, which is what keeps a
+        room the user already answered from being dragged back to invited by the
+        next message, and an invited room from being joined by one.
         """
         with self._lock:
             self.conn.execute(
-                "INSERT INTO conversations(id, dm, members, hidden, created) VALUES(?, 0, ?, 0, ?) "
+                "INSERT INTO conversations(id, dm, members, hidden, created, room_state) "
+                "VALUES(?, 0, ?, 0, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET hidden=0",
                 (conv, self._enc(json.dumps(members)),
-                 created or int(time.time() * 1000)))
+                 created or int(time.time() * 1000), state))
             self.conn.commit()
+
 
     def last_activity(self) -> dict:
         """conv -> when the conversation was last touched.
@@ -208,8 +239,13 @@ class Store:
         return act
 
     def rooms(self) -> list:
+        """Rooms the user has joined. An invited room is deliberately not listed:
+        being shown a conversation before agreeing to join it is exactly what the
+        join prompt exists to prevent."""
         return [r[0] for r in self.conn.execute(
-            "SELECT id FROM conversations WHERE dm=0 AND hidden=0")]
+            "SELECT id FROM conversations WHERE dm=0 AND hidden=0 AND room_state IN (?, ?)",
+            (ROOM_JOINED, ROOM_JOINED_BUDDIES))]
+
 
     def members(self, conv: str) -> dict:
         row = self.conn.execute("SELECT members FROM conversations WHERE id=?", (conv,)).fetchone()
@@ -220,6 +256,23 @@ class Store:
     def is_room(self, conv: str) -> bool:
         row = self.conn.execute("SELECT dm FROM conversations WHERE id=?", (conv,)).fetchone()
         return bool(row) and row[0] == 0
+
+    def room_state(self, conv: str):
+        row = self.conn.execute(
+            "SELECT room_state FROM conversations WHERE id=?", (conv,)).fetchone()
+        return None if row is None else row[0]
+
+    def is_joined(self, conv: str) -> bool:
+        """Only a fully joined room may have its roster admitted. An invited room
+        exists in the store so its backlog survives, but existing is not agreeing."""
+        return self.room_state(conv) == ROOM_JOINED
+
+    def set_room_state(self, conv: str, state: int) -> None:
+        with self._lock:
+            self.conn.execute("UPDATE conversations SET room_state=? WHERE id=?",
+                              (state, conv))
+            self.conn.commit()
+
 
     def delete_room(self, conv: str, scan_points: dict = None) -> None:
         with self._lock:

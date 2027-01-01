@@ -12,8 +12,8 @@ touches the store (run it on the UI thread). ``sync_peer`` is the synchronous
 convenience for the CLI.
 """
 
-from . import paths, protocol
-
+from . import protocol
+from .store import ROOM_INVITED, ROOM_JOINED
 
 
 class Sync:
@@ -78,44 +78,38 @@ class Sync:
         # a peer could rewrite the room we are in and receive our replies.
         members = protocol.valid_room_members(conv, opened.get("members"))
         if members:
-            # Decide before ensure_room creates the room, so a brand-new
-            # conversation cannot be made eligible by its own message.
-            admit = can_admit_roster(self.store, conv, peer)
-            self.store.ensure_room(conv, {m["node"]: m for m in members.values()})
-            # A room can include non-buddies, and the tailcat transport admits only
-            # registered peers, so an admissible roster must be registered or its
-            # members' messages never reach us at all.
-            if admit:
+            roster = {m["node"]: m for m in members.values()}
+            if self.store.room_state(conv) is None:
+                # A room we have never answered is created as an invitation. The
+                # backlog is stored so nothing is lost, but the room is not listed
+                # and nobody in it becomes reachable until the user says yes: a
+                # peer must not be able to enroll us by sending a message.
+                self.store.ensure_room(conv, roster, state=ROOM_INVITED)
+            else:
+                # ensure_room never changes an existing state, so an answered room
+                # cannot be dragged back to invited and an invited one cannot
+                # self-join by being written to again.
+                self.store.ensure_room(conv, roster)
+            if can_admit_roster(self.store, conv):
+                # A joined room can include non-buddies, and the tailcat transport
+                # admits only registered peers: register or their messages never
+                # reach us at all.
                 self.client.register_room_members(members.values())
-
-
         new = self.store.ingest(conv, peer, seq, opened["ts"], opened["text"])
         return conv, new
 
 
-def can_admit_roster(store, conv: str, sender: str) -> bool:
-    """Whether a message's roster may grant transport admission to the peers it names.
+def can_admit_roster(store, conv: str) -> bool:
+    """Whether the roster of ``conv`` may grant transport admission.
 
-    A room id is the hash of its member set, so a "valid" roster is only
-    self-consistent: any sender can mint one naming any nodes they choose. The
-    roster is therefore not its own authority. Two things are:
+    Consent is the test, not the roster. A room id is the hash of its member set,
+    so a roster can only ever prove that it is self-consistent: anyone can mint one
+    naming any nodes they like and address it to the id they computed from them.
+    Nothing about the roster itself says the user agreed to it.
 
-    * the room is one we already joined - and because the id is the hash of the
-      member set, its roster can never differ from the set we agreed to;
-    * the sender is already a contact, which is the buddy-introducing-peers case
-      the room feature exists for.
-
-    Anything else admits nothing. That closes the case the eager call left open:
-    a peer we only ever reached because some roster named them must not be able to
-    widen our admitted set further.
+    So only a room the user joined admits its roster. Rooms the user created are
+    joined on insertion; rooms a peer introduced begin as invitations and admit
+    nobody until answered. ``ROOM_JOINED_BUDDIES`` is deliberately excluded - the
+    point of choosing it is that nobody new becomes reachable.
     """
-    if store.is_room(conv):
-        return True
-    try:
-        contacts = protocol.load_contacts(paths.contacts_path())
-    except (OSError, ValueError):
-        return False
-    node = (sender or "").lower()
-    return any(info.get("node", "").lower() == node
-               for name, info in contacts.items() if name != "_self")
-
+    return store.room_state(conv) == ROOM_JOINED

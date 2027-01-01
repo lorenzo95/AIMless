@@ -1,26 +1,26 @@
-"""Roster admission must follow trust, not precede it.
+"""Room consent: joining is the moment reachability is granted, not receiving.
 
 A room id is the hash of its member set, so `valid_room_members` only proves a
 roster is internally consistent - any sender can construct one naming any nodes
-they choose. Registering it with the daemon is what makes a tailcat peer able to
-reach us at all, so treating the roster as its own authority let any incoming
-message silently widen the admitted set, including from a peer that a previous
-roster had introduced. Deny, which leaves the sender "a stranger", never took
-that reachability back.
+they choose, then address it to the id they computed from them. Registering that
+roster with the daemon is what makes a tailcat peer able to reach us at all, so
+treating the roster as its own authority let an inbound message widen the admitted
+set without anyone agreeing to anything.
 
-The rule under test: admit a roster only for a room we already joined, or when
-the sender is already a contact. Messages must still be stored either way, so the
-user can see who was knocking before deciding.
+The rule under test: a roster may only be admitted for a room the user joined.
+Rooms the user created are joined on insertion; rooms a peer introduced begin as
+invitations, are stored but not listed, and admit nobody until answered.
 """
 import os
 
-from aimless import paths, protocol
+from aimless import protocol
 from aimless.service import Sync, can_admit_roster
-from aimless.store import Store
+from aimless.store import (ROOM_INVITED, ROOM_JOINED, ROOM_JOINED_BUDDIES,
+                           ROOM_REFUSED, Store)
 
 ME = "aa" * 32
-CONTACT = "bb" * 32
-STRANGER = "dd" * 32
+BOB = "bb" * 32
+CAROL = "dd" * 32
 
 
 class FakeClient:
@@ -44,8 +44,8 @@ def _store(tmp_path):
 def _roster():
     return [
         {"node": ME, "pubkey": "p-me", "screen": "me", "addr": "tcME"},
-        {"node": CONTACT, "pubkey": "p-contact", "screen": "Bob", "addr": "tcBOB"},
-        {"node": STRANGER, "pubkey": "p-stranger", "screen": "Eve", "addr": "tcEVE"},
+        {"node": BOB, "pubkey": "p-bob", "screen": "Bob", "addr": "tcBOB"},
+        {"node": CAROL, "pubkey": "p-carol", "screen": "Carol", "addr": "tcCAROL"},
     ]
 
 
@@ -53,94 +53,114 @@ def _conv(members):
     return protocol.room_id([m["node"] for m in members])
 
 
-def _as_contact(tmp_path, monkeypatch, node):
-    """Make `node` a real contact, through the same path the app reads."""
-    path = os.path.join(str(tmp_path), "contacts.json")
-    contacts = {f"pal-{node[:6]}": {"pubkey": "p", "node": node, "screen": "Bob", "addr": "tcBOB"}}
-    protocol.save_contacts(path, contacts)
-    monkeypatch.setattr(paths, "contacts_path", lambda: path)
-    return path
+def _invite_message(members):
+    return {"conv": _conv(members), "from": "p-carol", "ts": 1,
+            "text": "join us", "screen": "Carol", "members": members}
 
 
-def test_roster_from_a_non_contact_admits_nobody(tmp_path):
-    """The hole: a sender we are not in a room with and who is not a contact
-    hands us a self-consistent roster. None of its members may be admitted."""
+def test_roster_from_an_unanswered_room_admits_nobody(tmp_path):
+    """The hole: a self-consistent roster for a room nobody agreed to."""
     members = _roster()
     client = FakeClient()
-    sync = Sync(client, _store(tmp_path))
+    store = _store(tmp_path)
+    sync = Sync(client, store)
 
-    opened = {"conv": _conv(members), "from": "p-stranger", "ts": 1,
-              "text": "join my room", "screen": "Eve", "members": members}
-    conv, _new = sync._route(STRANGER, 1, opened)
+    conv, _new = sync._route(CAROL, 1, _invite_message(members))
 
     assert conv == _conv(members), "the message must still route to its conversation"
-    assert client.admitted == [], "an untrusted roster widened the admitted set"
+    assert client.admitted == [], "an unanswered roster widened the admitted set"
+    assert store.room_state(conv) == ROOM_INVITED
+    assert conv not in store.rooms(), "an invited room must not appear as joined"
 
 
-def test_already_joined_room_still_admits_non_buddy_members(tmp_path):
-    """The reason the call exists: once we are in the room, non-buddies must be
-    admitted or their messages never arrive. The room id is the hash of its
-    member set, so that roster can never differ from what we agreed to."""
+def test_created_room_admits_its_roster(tmp_path):
+    """Whoever creates a room has agreed to it, so its members are admissible -
+    this is the case an over-strict gate would silently break."""
     members = _roster()
     conv = _conv(members)
     client = FakeClient()
     store = _store(tmp_path)
     store.ensure_room(conv, {m["node"]: m for m in members})
-    client.admitted.clear()
     sync = Sync(client, store)
 
-    opened = {"conv": conv, "from": "p-stranger", "ts": 2,
-              "text": "hello", "screen": "Eve", "members": members}
-    sync._route(STRANGER, 2, opened)
+    sync._route(CAROL, 2, _invite_message(members))
 
-    assert STRANGER in client.admitted or CONTACT in client.admitted, (
-        "a member of a room we joined was not admitted - their messages can "
-        "never reach us")
+    assert can_admit_roster(store, conv) is True
+    assert CAROL in client.admitted and BOB in client.admitted
 
 
-def test_contact_introducing_a_room_admits_its_members(tmp_path, monkeypatch):
-    """A buddy naming a room with someone we have not met is the supported
-    invite path, so it must keep admitting."""
-    members = _roster()
-    _as_contact(tmp_path, monkeypatch, CONTACT)
-    client = FakeClient()
-    sync = Sync(client, _store(tmp_path))
-
-    opened = {"conv": _conv(members), "from": "p-contact", "ts": 3,
-              "text": "meet Eve", "screen": "Bob", "members": members}
-    sync._route(CONTACT, 3, opened)
-
-    assert STRANGER in client.admitted, (
-        "a contact's room invitation no longer admits the room it names")
-
-
-def test_deferred_admission_still_stores_the_message(tmp_path):
-    """Withholding admission must not swallow anything: the user has to be able
-    to see who was knocking before deciding."""
+def test_buddies_only_join_admits_nobody_new(tmp_path):
+    """The middle option has to mean something: joining without widening reach.
+    The room is listed, but no roster node is admitted by virtue of the roster."""
     members = _roster()
     conv = _conv(members)
     client = FakeClient()
     store = _store(tmp_path)
-    sync = Sync(client, store)
+    store.ensure_room(conv, {m["node"]: m for m in members})
+    store.set_room_state(conv, ROOM_JOINED_BUDDIES)
 
-    opened = {"conv": conv, "from": "p-stranger", "ts": 4,
-              "text": "please meet Eve", "screen": "Eve", "members": members}
-    sync._route(STRANGER, 4, opened)
+    assert conv in store.rooms(), "a buddies-only room is still a room we are in"
+    assert can_admit_roster(store, conv) is False, (
+        "buddies-only admitted the roster, which is what the option rules out")
+
+
+def test_refused_room_is_never_listed_or_admitted(tmp_path):
+    members = _roster()
+    conv = _conv(members)
+    client = FakeClient()
+    store = _store(tmp_path)
+    store.ensure_room(conv, {m["node"]: m for m in members})
+    store.set_room_state(conv, ROOM_REFUSED)
+
+    Sync(client, store)._route(CAROL, 3, _invite_message(members))
+
+    assert client.admitted == []
+    assert conv not in store.rooms()
+    assert store.room_state(conv) == ROOM_REFUSED, (
+        "a further message must not resurrect a refused room as invited")
+
+
+def test_answering_does_not_downgrade_a_joined_room(tmp_path):
+    """ensure_room runs on every inbound roster. It must never drag an answered
+    room back to an unanswered state, or the prompt would return forever."""
+    members = _roster()
+    conv = _conv(members)
+    store = _store(tmp_path)
+    store.ensure_room(conv, {m["node"]: m for m in members})
+    store.set_room_state(conv, ROOM_JOINED)
+
+    store.ensure_room(conv, {m["node"]: m for m in members})
+    assert store.room_state(conv) == ROOM_JOINED
+
+
+def test_deferred_admission_still_stores_the_message(tmp_path):
+    """Withholding admission must not swallow anything: the user has to be able to
+    see what was being asked before deciding."""
+    members = _roster()
+    conv = _conv(members)
+    client = FakeClient()
+    store = _store(tmp_path)
+
+    Sync(client, store)._route(CAROL, 4, _invite_message(members))
 
     assert store.messages(conv), "deferred admission also dropped the message"
     assert client.admitted == []
 
 
-def test_can_admit_roster_is_conservative_when_contacts_unreadable(tmp_path, monkeypatch):
-    """A contacts file we cannot parse must not become a reason to admit
-    everyone - and must not be treated as an empty allowlist crash path either."""
-    path = os.path.join(str(tmp_path), "contacts.json")
-    with open(path, "w") as f:
-        f.write("{not json")
-    monkeypatch.setattr(paths, "contacts_path", lambda: path)
-    store = _store(tmp_path)
+def test_old_databases_get_rooms_marked_joined(tmp_path):
+    """The consent column arrives with a default of joined on purpose: a new column
+    defaulting to invited would silently lock everyone out of rooms they are in."""
+    import sqlite3
 
-    assert can_admit_roster(store, "0" * 64, CONTACT) is False
-    store.ensure_room("1" * 64, {})
-    assert can_admit_roster(store, "1" * 64, CONTACT) is True, (
-        "an already joined room must stay admissible even if contacts are broken")
+    path = os.path.join(str(tmp_path), "legacy.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY, dm INTEGER NOT NULL DEFAULT 1,"
+                 " members BLOB, muted INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0,"
+                 " created INTEGER NOT NULL DEFAULT 0)")
+    conn.execute("INSERT INTO conversations(id, dm, members) VALUES(?, 0, '{}')", ("legacy-room",))
+    conn.commit()
+    conn.close()
+
+    store = Store(path, "passphrase")
+    assert store.room_state("legacy-room") == ROOM_JOINED
+    assert store.rooms() == ["legacy-room"]

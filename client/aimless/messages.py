@@ -16,6 +16,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gdk, GdkPixbuf, Gio, Pango
 
 from . import protocol, service
+from .store import ROOM_INVITED, ROOM_REFUSED
+
 
 from .daemon import DaemonError
 from .notify import (notify_new_message, play_notification_sound, should_notify,
@@ -1444,30 +1446,56 @@ class MessagesView(Gtk.Box):
                 self._maybe_scroll()
             return
         contact_nodes = {info["node"] for info in session.contacts().values()}
-        # A room can include people who are not buddies, and the tailcat transport
-        # admits only registered peers, so an admissible roster has to be registered
-        # or its members' handshakes are ignored and nothing they send arrives.
-        # "Admissible" is the same test the history path applies: a room we already
-        # joined, or a sender who is already a contact. A roster only has to hash to
-        # its own conversation id, so without this check any sender - including one a
-        # roster introduced - could widen our admitted set without asking.
-        if roster and service.can_admit_roster(session.cache, conv, node):
+        roster_members = {}
+        if roster:
+            roster_members = {
+                m["node"]: {"node": m["node"], "pubkey": m["pubkey"],
+                            "screen": m.get("screen", ""), "addr": m.get("addr", "")}
+                for m in roster.values()}
+        state = session.cache.room_state(conv) if roster else None
+        if roster and state in (None, ROOM_INVITED):
+            # A room we have never answered is an invitation, whoever sent it. The
+            # roster is the credential here - joining admits every node in it - and a
+            # roster only has to hash to a conversation id the sender computed, so
+            # neither the roster itself nor a friendly sender can show that the user
+            # agreed. Keep the backlog, ask, and admit nobody meanwhile.
+            session.cache.ensure_room(conv, roster_members, state=ROOM_INVITED,
+                                      created=opened["ts"])
+            if not session.cache.is_muted(node):
+                session.cache.add_pending({
+                    "node": node, "pubkey": opened.get("from"),
+                    "screen": opened.get("screen") or node[:8],
+                    "conv": conv, "members": list(roster.values()),
+                    "seq": ev.get("seq", 0), "ts": opened["ts"], "text": opened["text"],
+                })
+                self.app.surface_pending_requests()
+            session.cache.add_recv(conv, node, ev.get("seq", 0), opened["ts"],
+                                   opened["text"])
+            return
+        if roster and state == ROOM_REFUSED:
+            # Already declined. The message is kept but never shown, never admitted
+            # and never re-asked: prompting on every message would turn a refusal
+            # into a modal loop the user cannot opt out of.
+            session.cache.add_recv(conv, node, ev.get("seq", 0), opened["ts"],
+                                   opened["text"])
+            return
+        if roster and service.can_admit_roster(session.cache, conv):
+            # A joined room can include non-buddies, and the tailcat transport admits
+            # only registered peers, so the roster has to be registered or nothing
+            # they send ever arrives.
             run_async(lambda: session.client.register_room_members(roster.values()))
-
-        # A verified member of a room we are already in may write to it without
-        # being a buddy: the roster hashes to the conversation id, and the sender
-        # proves possession of that member's identity key. Membership is checked
-        # against the roster we stored, not the one offered, and the room must
-        # already exist so a stranger cannot create conversations out of nowhere.
+        # A verified member of a room we joined may write to it without being a
+        # buddy: the roster hashes to the conversation id, and the sender proves
+        # possession of that member's identity key. Membership is checked against the
+        # roster we stored, not the one offered.
         stored = session.cache.members(conv) if roster else {}
-        member_ok = (bool(roster) and session.cache.is_room(conv)
-                     and node in stored
+        member_ok = (bool(roster) and node in stored
                      and stored[node].get("pubkey") == opened.get("from"))
         if node not in contact_nodes and not member_ok:
             if session.cache.is_muted(node):
                 return
-            # A stranger's message stays out of our conversations: without a
-            # roster that checks out it is filed as a plain DM request.
+            # A stranger's message stays out of our conversations: without a roster
+            # that checks out it is filed as a plain DM request.
             session.cache.add_pending({
                 "node": node, "pubkey": opened.get("from"),
                 "screen": opened.get("screen") or node[:8],
@@ -1478,10 +1506,8 @@ class MessagesView(Gtk.Box):
             self.app.surface_pending_requests()
             return
         if roster:
-            session.cache.ensure_room(conv, {
-                m["node"]: {"node": m["node"], "pubkey": m["pubkey"],
-                            "screen": m.get("screen", ""), "addr": m.get("addr", "")}
-                for m in roster.values()}, created=opened["ts"])
+            session.cache.ensure_room(conv, roster_members, created=opened["ts"])
+
         thread = self.threads.get(conv)
         if thread is None:
             self.sync_sidebar()
