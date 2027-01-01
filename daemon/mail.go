@@ -228,8 +228,8 @@ func (m *Mail) persistContacts(cf contactsFile) error {
 	return os.Rename(tmp, m.contactsPath())
 }
 
-// RememberAddr stores a buddy's dial address (tailcat) and registers it with the
-// transport so we can dial it and admit its connections. Persisted in
+// RememberAddr stores a buddy's dial address (tailcat) so we can dial it, then
+// republishes the admission policy so it can dial us. Persisted in
 // contacts.json so it survives a restart.
 func (m *Mail) RememberAddr(pub ed25519.PublicKey, addr string) error {
 	peerHex := hex.EncodeToString(pub)
@@ -257,6 +257,9 @@ func (m *Mail) RememberAddr(pub ed25519.PublicKey, addr string) error {
 	if n := m.nodeRef(); n != nil {
 		n.AddPeerAddr(pub, addr)
 	}
+	// Knowing the address no longer admits anyone, so publish the changed policy and
+	// let the buddy we just learned reach us.
+	m.syncAdmission()
 	return nil
 }
 
@@ -308,7 +311,13 @@ func (m *Mail) Block(pub ed25519.PublicKey) error {
 	m.blocked[peerHex] = struct{}{}
 	blocked := m.sortedBlockedLocked()
 	m.mu.Unlock()
-	return m.persistBlocked(blocked)
+	if err := m.persistBlocked(blocked); err != nil {
+		return err
+	}
+	// Blocking now reaches the network: the peer's admission is revoked and its live
+	// tunnel dropped, instead of its traffic merely being refused one layer up.
+	m.syncAdmission()
+	return nil
 }
 
 func (m *Mail) Unblock(pub ed25519.PublicKey) error {
@@ -321,7 +330,46 @@ func (m *Mail) Unblock(pub ed25519.PublicKey) error {
 	delete(m.blocked, peerHex)
 	blocked := m.sortedBlockedLocked()
 	m.mu.Unlock()
-	return m.persistBlocked(blocked)
+	if err := m.persistBlocked(blocked); err != nil {
+		return err
+	}
+	// Unblocking restores admission from the dial address that blocking kept on
+	// purpose, so a restored relationship needs no fresh invite exchange.
+	m.syncAdmission()
+	return nil
+}
+
+// syncAdmission republishes the transport's admitted set from policy: every peer
+// we hold a dial address for, minus the blocked list. It is the only path by
+// which admission changes, and every write to that policy ends with it, which is
+// what keeps the KeySet a projection of a single source of truth rather than a
+// second list that has to be kept in step by hand.
+//
+// It is idempotent by construction, so it is equally safe to call at startup and
+// from a block: republishing an unchanged policy changes nothing.
+//
+// A failed contacts read must not publish an empty set, which would lock out
+// every buddy because a file could not be read. The last published set is kept
+// instead, mirroring how Attach already treats a failed read.
+func (m *Mail) syncAdmission() {
+	n := m.nodeRef()
+	if n == nil {
+		return
+	}
+	cf, err := m.loadContactsFile()
+	if err != nil {
+		return
+	}
+	ids := make([]PeerID, 0, len(cf.Addrs))
+	for peerHex := range cf.Addrs {
+		if m.IsBlockedHex(peerHex) {
+			continue
+		}
+		if b, err := hex.DecodeString(peerHex); err == nil && len(b) == ed25519.PublicKeySize {
+			ids = append(ids, PeerID(b))
+		}
+	}
+	n.SetAdmittedPeers(ids)
 }
 
 func (m *Mail) sortedBlockedLocked() []string {
@@ -375,6 +423,13 @@ func (m *Mail) Watch(pub ed25519.PublicKey) error {
 	return nil
 }
 
+// Attach wires the transport in and publishes the admission policy for peers we
+// already know.
+//
+// This is where a restart used to undo a block silently: it re-registered every
+// persisted address, and admitting a key was a side effect of knowing an address.
+// Now the loop only records how to dial, and the single reconcile below decides
+// who may dial us, so a blocked peer stays out across a restart.
 func (m *Mail) Attach(node Transport) {
 	m.SetNode(node)
 	// Re-register persisted dial addresses (tailcat) so buddies are reachable
@@ -386,6 +441,7 @@ func (m *Mail) Attach(node Transport) {
 			}
 		}
 	}
+	m.syncAdmission()
 	go m.retryLoop()
 }
 

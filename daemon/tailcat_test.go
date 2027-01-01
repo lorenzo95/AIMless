@@ -54,9 +54,30 @@ func tcMail(t *testing.T, dir string, reg *tailcfg.DERPRegion) (*TailcatNode, *M
 	return node, mail
 }
 
+// tcLink wires two nodes at the transport level only: dial addresses plus the
+// admission that Mail would have published. Admitting is no longer implied by
+// knowing an address, so a harness that wants a working tunnel has to say so.
+// Tests that exercise blocking use tcBuddy, which persists the policy the way
+// production does.
 func tcLink(a, b *TailcatNode) {
 	a.AddPeerAddr(b.Pub(), b.Address())
 	b.AddPeerAddr(a.Pub(), a.Address())
+	a.SetAdmittedPeers([]PeerID{b.Pub()})
+	b.SetAdmittedPeers([]PeerID{a.Pub()})
+}
+
+// tcBuddy links two nodes the way the invite path does: the dial address is
+// persisted and admission is published from it. Block and unblock answer from
+// that persisted policy, so a harness that only poked the transport would be
+// testing something production never does.
+func tcBuddy(t *testing.T, a *TailcatNode, ma *Mail, b *TailcatNode, mb *Mail) {
+	t.Helper()
+	if err := ma.RememberAddr(b.Pub(), b.Address()); err != nil {
+		t.Fatalf("RememberAddr a->b: %v", err)
+	}
+	if err := mb.RememberAddr(a.Pub(), a.Address()); err != nil {
+		t.Fatalf("RememberAddr b->a: %v", err)
+	}
 }
 
 func tcWaitPayload(t *testing.T, ch chan []byte, want string, timeout time.Duration) {
@@ -253,7 +274,8 @@ func TestTailcatReconnectHealsWithoutTheWatchdog(t *testing.T) {
 // and the two ways to get that wrong are silent and opposite: a nil hook admits
 // every caller, while an empty KeySet admits none. Before any buddy is added
 // AIMless must refuse everyone, so the hook has to be wired to the KeySet instead
-// of left nil. Adding a buddy must then admit exactly that key.
+// of left nil. Publishing the admitted set must then admit exactly that key, and
+// revoking it must refuse that key again.
 func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 	reg := tcRegion(t)
 	node, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
@@ -275,17 +297,226 @@ func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 		t.Fatalf("buddy node: %v", err)
 	}
 	t.Cleanup(buddy.Stop)
-	node.AddPeerAddr(buddy.Pub(), buddy.Address())
-
 	buddyKey, err := nodePublicFromPeerID(buddy.Pub())
 	if err != nil {
 		t.Fatalf("nodePublicFromPeerID: %v", err)
 	}
+
+	// Knowing an address is a different decision from admitting its key: the
+	// address alone must leave the buddy refused, which is what makes admission
+	// revocable enough for block to mean anything.
+	node.AddPeerAddr(buddy.Pub(), buddy.Address())
+	if node.server.AllowClient(buddyKey) {
+		t.Fatal("AddPeerAddr still granted admission, so it could never be revoked")
+	}
+
+	// Publishing the policy then admits exactly that key.
+	node.SetAdmittedPeers([]PeerID{buddy.Pub()})
 	if !node.server.AllowClient(buddyKey) {
-		t.Fatal("AddPeerAddr did not admit the buddy's key")
+		t.Fatal("SetAdmittedPeers did not admit the buddy's key")
 	}
 	if node.server.AllowClient(stranger) {
 		t.Fatal("admitting one buddy also admitted strangers")
+	}
+
+	// And dropping the peer from the set refuses it again - the half that blocking
+	// depends on, which v0.7 could not express at all.
+	node.SetAdmittedPeers(nil)
+	if node.server.AllowClient(buddyKey) {
+		t.Fatal("removing the peer from the admitted set did not revoke it")
+	}
+
+}
+
+// tcTunnelUp reports whether the node still holds a live tunnel to a peer in
+// either direction. It reads the transport maps directly on purpose: the
+// question is what the tunnel layer believes, not what the mail layer allows.
+func tcTunnelUp(t *testing.T, n *TailcatNode, peerHex string) bool {
+	t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, conn := n.conns[peerHex]
+	_, client := n.clients[peerHex]
+	return conn || client
+}
+
+// TestTailcatBlockDropsTheTunnel is the transport half of blocking. Mail-layer
+// refusal already stops messages, but until block also revoked admission and
+// dropped the session, a blocked peer kept a live tunnel to us and could
+// redial whenever it liked.
+func TestTailcatBlockDropsTheTunnel(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("before")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, delivered, "before", 20*time.Second)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("the buddy was not admitted before the block")
+	}
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("no live tunnel to the buddy before the block")
+	}
+
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("block left the peer admitted to dial us")
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("block kept the live tunnel open")
+	}
+
+	// A blocked peer must not be able to put the tunnel back by redialling: the
+	// handshake itself has to be refused, before any mail-layer gate is reached.
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("after")); err != nil {
+		t.Logf("B's send returned an error, which is also fine: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if tcTunnelUp(t, nodeA, bHex) {
+			t.Fatal("a blocked peer re-established a tunnel by redialling")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestTailcatUnblockRestoresAdmission pins the invariant that makes revoking
+// admission affordable at all: blocking must never destroy the stored dial
+// address, or unblocking would require a fresh invite exchange.
+func TestTailcatUnblockRestoresAdmission(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("block left the peer admitted to dial us")
+	}
+	if err := mailA.Unblock(nodeB.Pub()); err != nil {
+		t.Fatalf("Unblock: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("unblock did not restore admission")
+	}
+
+	// The relationship works again with no new invite handed over.
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("again")); err != nil {
+		t.Fatalf("SendMsg after unblock: %v", err)
+	}
+	tcWaitPayload(t, delivered, "again", 20*time.Second)
+}
+
+// TestTailcatBlockSurvivesARestart closes the Attach asymmetry: restarting
+// re-registers every persisted address, so admission has to be reconciled
+// against the block list at attach time instead of replayed blindly.
+func TestTailcatBlockSurvivesARestart(t *testing.T) {
+	reg := tcRegion(t)
+	dir := t.TempDir()
+	nodeA, mailA := tcMail(t, dir, reg)
+	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	nodeC, _ := tcMail(t, t.TempDir(), reg)
+	// RememberAddr, not tcLink: a restart can only re-register what was actually
+	// persisted to contacts.json, or the blocked peer would stay out for the wrong
+	// reason and this test would prove nothing.
+	for _, b := range []*TailcatNode{nodeB, nodeC} {
+		if err := mailA.RememberAddr(b.Pub(), b.Address()); err != nil {
+			t.Fatalf("RememberAddr: %v", err)
+		}
+	}
+
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	cKey, err := nodePublicFromPeerID(nodeC.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	mailA.Close()
+	nodeA.Stop()
+
+	// Same datadir, fresh node and mail: exactly what a daemon restart does.
+	reborn, err := newTailcatNode(dir, reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("newTailcatNode after restart: %v", err)
+	}
+	rmail, err := NewMail(dir, 50, 1<<20, 250*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewMail after restart: %v", err)
+	}
+	reborn.SetHandlers(rmail.HandlePacket, rmail.PathUp)
+	rmail.Attach(reborn)
+	t.Cleanup(func() { rmail.Close(); reborn.Stop() })
+
+	if reborn.server.AllowClient(bKey) {
+		t.Fatal("a restart re-admitted the blocked peer")
+	}
+	if !reborn.server.AllowClient(cKey) {
+		t.Fatal("a restart dropped the peer that was never blocked")
+	}
+}
+
+// TestTailcatReinviteWhileBlockedDoesNotReopen pins that the blocked party cannot
+// undo a block on its own. Handing us a fresh invite stores a new address, but
+// the published policy is still derived from the block list, so only an explicit
+// unblock lets them back in.
+func TestTailcatReinviteWhileBlockedDoesNotReopen(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("block left the peer admitted to dial us")
+	}
+
+	// The blocked peer supplies a new invite. Importing it must succeed - we do
+	// learn the address - without silently reversing the user's decision.
+	if err := mailA.RememberAddr(nodeB.Pub(), nodeB.Address()); err != nil {
+		t.Fatalf("RememberAddr while blocked: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("re-importing a blocked peer's invite restored its admission")
+	}
+
+	// An explicit unblock is the only way back, and it needs no new invite.
+	if err := mailA.Unblock(nodeB.Pub()); err != nil {
+		t.Fatalf("Unblock: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("unblock did not restore admission after a re-import")
 	}
 }
 
@@ -315,9 +546,12 @@ func TestTailcatUnlinkedPeerCannotDeliver(t *testing.T) {
 	case <-time.After(8 * time.Second):
 	}
 
-	// B now adds A. The send is still journaled, so the retry loop must land it
-	// without A needing a fresh invitation.
-	nodeB.AddPeerAddr(nodeA.Pub(), nodeA.Address())
+	// B now adds A through the contacts layer, which is what publishes admission
+	// under the new contract. The send is still journaled, so the retry loop must
+	// land it without A needing a fresh invitation.
+	if err := mailB.RememberAddr(nodeA.Pub(), nodeA.Address()); err != nil {
+		t.Fatalf("RememberAddr B: %v", err)
+	}
 	tcWaitPayload(t, delivered, "unsolicited", 30*time.Second)
 }
 

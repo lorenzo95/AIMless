@@ -161,7 +161,13 @@ type TailcatNode struct {
 	// lives here and the hook reads it. The hook must be non-nil: a nil
 	// AllowClient admits everybody, while an empty set admits nobody, which is
 	// what we want before any buddy is added.
-	allowed        tailcat.KeySet
+	allowed tailcat.KeySet
+	// admitted mirrors which peers are currently published into allowed, so
+	// SetAdmittedPeers can diff against what it last published. It exists because
+	// KeySet has no list accessor and cannot be replaced wholesale: it holds a
+	// mutex that the server keeps a pointer into via the Contains hook. Guarded
+	// by mu. It is bookkeeping, never policy - Mail decides who belongs here.
+	admitted       map[string]key.NodePublic
 	logger         *aimlessLogger
 	relay          RelayConfig
 	derpMapURL     string
@@ -245,6 +251,7 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 		relay:       relay,
 		derpMapURL:  derpMapURL,
 		addrs:       make(map[string]string),
+		admitted:    make(map[string]key.NodePublic),
 		clients:     make(map[string]*tailcat.Client),
 		conns:       make(map[string]net.Conn),
 		connects:    make(map[string]chan struct{}),
@@ -431,16 +438,76 @@ func (t *TailcatNode) firePathUp(peerHex string) {
 
 // --- peer address registry / admission ---
 
-// AddPeerAddr registers a buddy's dial address and admits its key to our server.
-// Contacts are mutual in AIMless, so registering a peer both lets us dial it and
-// lets it dial us.
+// AddPeerAddr registers a buddy's dial address so we can dial it. It no longer
+// admits the peer's key: knowing how to reach someone is not the same decision
+// as letting them reach us, and admission has to stay revocable. The complete
+// admitted set is published by SetAdmittedPeers, which Mail calls whenever the
+// policy behind it changes.
 func (t *TailcatNode) AddPeerAddr(id PeerID, addr string) {
 	peerHex := hex.EncodeToString(id)
 	t.mu.Lock()
 	t.addrs[peerHex] = addr
 	t.mu.Unlock()
-	if np, err := nodePublicFromPeerID(id); err == nil {
+}
+
+// SetAdmittedPeers makes the admitted set exactly ids and drops every peer that
+// leaves it.
+//
+// It is a diff rather than a rebuild because a KeySet cannot be replaced (it
+// holds a mutex the server keeps a pointer into) and has no list accessor, so
+// the admitted mirror is what makes "who is in there now" knowable.
+//
+// Revoking admission is only half of it: tailcat consults AllowClient when a
+// client connects, so a peer that is already connected keeps its tunnel until
+// DisconnectClient says otherwise. Both halves are what turn block from "denied
+// at the next restart" into "unreachable now". Our own outbound side is torn
+// down too, otherwise we would hold a client to a peer we have just banned.
+//
+// The stored dial address is deliberately left alone. Blocking has to stay
+// reversible without a fresh invite exchange, so only admission and the live
+// session are withdrawn.
+func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
+	want := make(map[string]key.NodePublic, len(ids))
+	for _, id := range ids {
+		np, err := nodePublicFromPeerID(id)
+		if err != nil {
+			continue
+		}
+		want[hex.EncodeToString(id)] = np
+	}
+
+	type revoked struct {
+		peerHex string
+		np      key.NodePublic
+		conn    net.Conn
+	}
+	var gone []revoked
+
+	t.mu.Lock()
+	for peerHex, np := range t.admitted {
+		if _, ok := want[peerHex]; ok {
+			continue
+		}
+		gone = append(gone, revoked{peerHex: peerHex, np: np, conn: t.conns[peerHex]})
+		t.allowed.Remove(np)
+	}
+	for peerHex, np := range want {
+		if _, ok := t.admitted[peerHex]; ok {
+			continue
+		}
 		t.allowed.Add(np)
+	}
+	t.admitted = want
+	t.mu.Unlock()
+
+	// Outside the lock: DisconnectClient takes a tailcat lock, and closing a conn
+	// wakes readLoop, which returns through evictConn and wants mu.
+	for _, r := range gone {
+		if t.server != nil {
+			t.server.DisconnectClient(r.np)
+		}
+		t.evictConn(r.peerHex, r.conn)
+		t.logger.Printf("tailcat: admission revoked for %s - dropped the tunnel", shortHex(r.peerHex))
 	}
 }
 

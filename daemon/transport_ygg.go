@@ -38,8 +38,15 @@ func (y *YggNode) DefaultPeers() []string { return defaultPeers }
 
 const transportName = "yggdrasil"
 
-// AddPeerAddr is a no-op for Yggdrasil: peers are routed by node key.
+// AddPeerAddr is a no-op for Yggdrasil: peers are routed by node key, so there
+// is no dial address to remember and no admission to grant.
 func (y *YggNode) AddPeerAddr(id PeerID, addr string) {}
+
+// SetAdmittedPeers is a no-op for Yggdrasil: the mesh has neither an admission
+// list nor a per-peer session to drop. Blocking on this transport is therefore
+// enforced by the mail layer alone, which is the honest reading of the
+// interface contract rather than a silent approximation.
+func (y *YggNode) SetAdmittedPeers(ids []PeerID) {}
 
 // PeerPaths is not meaningful for Yggdrasil: there is no relay-vs-direct notion
 // per peer, the mesh routes by node key. nil keeps "paths" out of the status

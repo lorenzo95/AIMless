@@ -85,10 +85,20 @@ type Transport interface {
 	PeerPaths() []peerPath
 	MTU() int
 	DefaultPeers() []string
-	// AddPeerAddr registers a buddy's dial address (tailcat) and admits its
-	// key to our server. The Yggdrasil transport ignores it (routing is by
-	// node key, so no address is needed).
+	// AddPeerAddr registers a buddy's dial address (tailcat) so we can reach it.
+	// Admitting its key is deliberately NOT a side effect of knowing an address:
+	// the transport admits exactly the set published by SetAdmittedPeers. The
+	// Yggdrasil transport ignores this (routing is by node key, so no address is
+	// needed).
 	AddPeerAddr(id PeerID, addr string)
+	// SetAdmittedPeers publishes the complete set of peers allowed to dial our
+	// server. It is idempotent and reconciling: a peer missing from the set has
+	// its admission revoked and its live tunnel dropped, so calling it is how
+	// policy changes reach the network. Mail owns the policy (the addresses we
+	// hold, minus the block list) and is the only caller; the transport never
+	// widens or narrows the set on its own. Yggdrasil has no admission concept
+	// and ignores it, which is why blocking there stays mail-layer only.
+	SetAdmittedPeers(ids []PeerID)
 	// SetRelay persists a new DERP relay configuration (tailcat) and returns
 	// the current address. The new relay applies on the next daemon restart —
 	// changing the relay changes the address, so invites go stale. Yggdrasil
