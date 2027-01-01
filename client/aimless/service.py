@@ -12,7 +12,8 @@ touches the store (run it on the UI thread). ``sync_peer`` is the synchronous
 convenience for the CLI.
 """
 
-from . import protocol
+from . import paths, protocol
+
 
 
 class Sync:
@@ -77,10 +78,44 @@ class Sync:
         # a peer could rewrite the room we are in and receive our replies.
         members = protocol.valid_room_members(conv, opened.get("members"))
         if members:
+            # Decide before ensure_room creates the room, so a brand-new
+            # conversation cannot be made eligible by its own message.
+            admit = can_admit_roster(self.store, conv, peer)
             self.store.ensure_room(conv, {m["node"]: m for m in members.values()})
-            # A room can include non-buddies, and the tailcat transport admits
-            # only registered peers: admit the whole roster or their messages
-            # never reach us at all.
-            self.client.register_room_members(members.values())
+            # A room can include non-buddies, and the tailcat transport admits only
+            # registered peers, so an admissible roster must be registered or its
+            # members' messages never reach us at all.
+            if admit:
+                self.client.register_room_members(members.values())
+
+
         new = self.store.ingest(conv, peer, seq, opened["ts"], opened["text"])
         return conv, new
+
+
+def can_admit_roster(store, conv: str, sender: str) -> bool:
+    """Whether a message's roster may grant transport admission to the peers it names.
+
+    A room id is the hash of its member set, so a "valid" roster is only
+    self-consistent: any sender can mint one naming any nodes they choose. The
+    roster is therefore not its own authority. Two things are:
+
+    * the room is one we already joined - and because the id is the hash of the
+      member set, its roster can never differ from the set we agreed to;
+    * the sender is already a contact, which is the buddy-introducing-peers case
+      the room feature exists for.
+
+    Anything else admits nothing. That closes the case the eager call left open:
+    a peer we only ever reached because some roster named them must not be able to
+    widen our admitted set further.
+    """
+    if store.is_room(conv):
+        return True
+    try:
+        contacts = protocol.load_contacts(paths.contacts_path())
+    except (OSError, ValueError):
+        return False
+    node = (sender or "").lower()
+    return any(info.get("node", "").lower() == node
+               for name, info in contacts.items() if name != "_self")
+

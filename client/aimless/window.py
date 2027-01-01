@@ -302,6 +302,13 @@ class AimlessWindow(Gtk.Window):
                 # conversation that already exists, so a request cannot
                 # hijack a room we are in.
                 self.session.cache.ensure_room(req["conv"], members)
+                # Accepting is the consent the deferred admission was waiting for.
+                # A roster we have not agreed to is never admitted on receive, so
+                # this is the only place the other members get registered: without
+                # it a room accepted from an invitation would stay unreachable for
+                # every non-buddy in it.
+                run_async(lambda: self.session.client.register_room_members(list(members.values())))
+
             self.session.cache.add_recv(conv, req["node"],
                                         req.get("seq", 0), req.get("ts", 0), req.get("text", ""))
             self.contacts.refresh()

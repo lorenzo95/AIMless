@@ -706,6 +706,51 @@ def test_gui_request_accept_and_deny(gtk_app, tmp_path, monkeypatch):
     assert win.session.cache.msgs(stranger2) == []
     assert stranger2 not in win.messages.threads
 
+def test_gui_accepting_an_invitation_admits_the_whole_room(gtk_app, monkeypatch):
+    """Receive defers admission for a roster the user has not agreed to, so
+    Accept is the only thing that registers the other members. Without it an
+    accepted room stays unreachable for every non-buddy in it - the exact case
+    register_room_members exists to serve."""
+    win = gtk_app["win"]
+    bob, carol = "bc" * 32, "de" * 32
+    members = [{"node": bob, "pubkey": "ff" * 32, "screen": "Bob", "addr": "tcBOB"},
+               {"node": carol, "pubkey": "ee" * 32, "screen": "Carol", "addr": "tcCAROL"}]
+    conv = protocol.room_id([m["node"] for m in members])
+    admitted = []
+    monkeypatch.setattr(win.session.client, "register_room_members",
+                        lambda ms: admitted.extend(m["node"] for m in ms))
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.ACCEPT)
+    win.session.cache.add_pending({"node": bob, "pubkey": "ff" * 32, "screen": "Bob",
+                                   "conv": conv, "members": members, "seq": 1,
+                                   "ts": 1000, "text": "join us"})
+    win.surface_pending_requests()
+    pump(2)
+    assert carol in admitted, ("accepting the invitation never admitted the other "
+                               "member, so the accepted room stays unreachable")
+    assert bob in admitted
+
+
+def test_gui_denying_an_invitation_admits_nobody(gtk_app, monkeypatch):
+    """The counterpart: a declined roster must leave reachability alone. The code
+    says Deny leaves the sender "a stranger", and that has to mean unreachable,
+    not merely unmessaged."""
+    win = gtk_app["win"]
+    bob, carol = "bc" * 32, "de" * 32
+    members = [{"node": bob, "pubkey": "ff" * 32, "screen": "Bob", "addr": "tcBOB"},
+               {"node": carol, "pubkey": "ee" * 32, "screen": "Carol", "addr": "tcCAROL"}]
+    conv = protocol.room_id([m["node"] for m in members])
+    admitted = []
+    monkeypatch.setattr(win.session.client, "register_room_members",
+                        lambda ms: admitted.extend(m["node"] for m in ms))
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.REJECT)
+    win.session.cache.add_pending({"node": bob, "pubkey": "ff" * 32, "screen": "Bob",
+                                   "conv": conv, "members": members, "seq": 1,
+                                   "ts": 1000, "text": "join us"})
+    win.surface_pending_requests()
+    pump(1)
+    assert admitted == [], "a denied invitation still admitted the room"
+
+
 
 def test_gui_accepted_room_message_redraws_open_conversation(gtk_app, monkeypatch):
     """A message from a non-buddy in an open room is withheld behind the

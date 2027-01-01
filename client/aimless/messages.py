@@ -15,7 +15,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gdk, GdkPixbuf, Gio, Pango
 
-from . import protocol
+from . import protocol, service
+
 from .daemon import DaemonError
 from .notify import (notify_new_message, play_notification_sound, should_notify,
                      should_play_sound, sound_enabled)
@@ -1443,12 +1444,16 @@ class MessagesView(Gtk.Box):
                 self._maybe_scroll()
             return
         contact_nodes = {info["node"] for info in session.contacts().values()}
-        # A room can include people who are not buddies. Admit the whole roster
-        # to the daemon: the tailcat transport accepts only registered peers, so
-        # otherwise a non-buddy member's handshake is ignored and nothing they
-        # send ever arrives.
-        if roster:
+        # A room can include people who are not buddies, and the tailcat transport
+        # admits only registered peers, so an admissible roster has to be registered
+        # or its members' handshakes are ignored and nothing they send arrives.
+        # "Admissible" is the same test the history path applies: a room we already
+        # joined, or a sender who is already a contact. A roster only has to hash to
+        # its own conversation id, so without this check any sender - including one a
+        # roster introduced - could widen our admitted set without asking.
+        if roster and service.can_admit_roster(session.cache, conv, node):
             run_async(lambda: session.client.register_room_members(roster.values()))
+
         # A verified member of a room we are already in may write to it without
         # being a buddy: the roster hashes to the conversation id, and the sender
         # proves possession of that member's identity key. Membership is checked
