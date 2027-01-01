@@ -267,15 +267,65 @@ func (m *Mail) RememberAddr(pub ed25519.PublicKey, addr string) error {
 // It is the revoke half of a declined request, so that saying no to someone
 // leaves them unreachable rather than merely unmessaged.
 //
-// Deliberately not Block. Nothing touches the block list, so a later invite that
-// the user actually consented to admits them again with no unblocking step.
-// Their mail rows stay: deciding who may connect is a different question from
-// deleting what they once sent.
+// Deliberately not Block, and deliberately not RemovePeer. Nothing touches the block
+// list, so a later invite that the user actually consented to admits them again with
+// no unblocking step. Their mail rows stay, too: deciding who may connect is a
+// different question from deleting what they once sent.
 func (m *Mail) Forget(pub ed25519.PublicKey) error {
+	_, err := m.revokePeer(pub)
+	return err
+}
+
+// RemovePeer is what the user means by removing a buddy: everything Forget revokes,
+// plus the record that they were ever here. Their stored journals and attachment
+// chunks are deleted, and the presence entry and the in-memory mailbox go with them.
+//
+// The two stay apart because they answer different questions. A decline is a
+// correction - re-inviting brings the peer back along with the messages that were
+// already exchanged - while removing is a severance, and keeping their words
+// afterwards would leave the daemon holding someone's history for a peer the user has
+// erased.
+//
+// Blocking is not consulted either way: removing someone does not add them to the deny
+// list, so a later re-add needs no unblocking step.
+//
+// Every step runs even when an earlier one fails and the first error is returned, so a
+// partial removal is reported rather than looking like success.
+func (m *Mail) RemovePeer(pub ed25519.PublicKey) error {
+	peerHex := hex.EncodeToString(pub)
+	_, revokeErr := m.revokePeer(pub)
+	var purgeErr error
+	if m.db != nil {
+		purgeErr = m.db.PurgePeer(peerHex)
+	}
+	// Only once the rows are gone: dropping the mailbox earlier would let a flush in
+	// flight rebuild it over a journal that is about to be purged. boxFor recreates a
+	// mailbox on demand, so nothing here is permanent - which is exactly why removing
+	// must clear it, since Buddies() is built from this map and the presence loop
+	// probes everything in it.
+	m.dropBox(peerHex)
+	if p := m.presenceRef(); p != nil {
+		p.ForgetPeer(peerHex)
+	}
+	if revokeErr != nil {
+		return revokeErr
+	}
+	return purgeErr
+}
+
+// revokePeer is the shared half of Forget and RemovePeer: it drops the peer from
+// contacts.json (both the roster entry and the dial address), tells the transport to
+// forget them outright, and republishes the admitted set - which is what revokes their
+// admission and drops a live tunnel.
+//
+// It reports whether there was anything to revoke. A peer the daemon never knew leaves
+// nothing to do, and that is not an error: RemovePeer still has to clear rows that
+// outlived the roster entry.
+func (m *Mail) revokePeer(pub ed25519.PublicKey) (bool, error) {
 	peerHex := hex.EncodeToString(pub)
 	cf, err := m.loadContactsFile()
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, hadAddr := cf.Addrs[peerHex]
 	kept := make([]string, 0, len(cf.Contacts))
@@ -288,12 +338,12 @@ func (m *Mail) Forget(pub ed25519.PublicKey) error {
 		kept = append(kept, c)
 	}
 	if !hadAddr && !removed {
-		return nil // never known: nothing to revoke
+		return false, nil // never known: nothing to revoke
 	}
 	cf.Contacts = kept
 	delete(cf.Addrs, peerHex)
 	if err := m.persistContacts(cf); err != nil {
-		return err
+		return false, err
 	}
 	// The transport forgets the peer outright - address, admission and session -
 	// which is more than a block does: a declined peer must not stay dialable. Then
@@ -302,8 +352,7 @@ func (m *Mail) Forget(pub ed25519.PublicKey) error {
 		n.ForgetPeer(pub)
 	}
 	m.syncAdmission()
-
-	return nil
+	return true, nil
 }
 
 type blockedFile struct {
@@ -509,6 +558,18 @@ func (m *Mail) boxFor(peerHex string) (*Mailbox, error) {
 	box := &Mailbox{journal: journal, inbox: inbox, attach: attach}
 	m.boxes[peerHex] = box
 	return box, nil
+}
+
+// dropBox throws away a peer's in-memory mailbox. The stores it holds are thin
+// wrappers over rows that PurgePeer has already deleted, but the map entry is state
+// on its own: Buddies() is built from it and the presence loop probes everything that
+// function returns, so a removed buddy left in the map keeps being probed and their
+// presence entry comes straight back. boxFor rebuilds a mailbox on demand, so this is
+// never destructive.
+func (m *Mail) dropBox(peerHex string) {
+	m.mu.Lock()
+	delete(m.boxes, peerHex)
+	m.mu.Unlock()
 }
 
 func (m *Mail) SendMsg(to ed25519.PublicKey, payload []byte) (uint64, error) {

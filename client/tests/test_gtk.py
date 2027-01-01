@@ -790,6 +790,54 @@ def test_gui_denying_survives_a_daemon_without_forget(gtk_app, monkeypatch):
     pump(1)
     assert not win.session.cache.pending(), "the decline was not recorded"
 
+def test_gui_remove_buddy_wipes_local_history_and_cuts_them_off(gtk_app, monkeypatch):
+    """Remove is the erasing verb. Before this it was three lines that edited
+    contacts.json, so the transcript stayed on disk and returned the moment the peer
+    was re-added - and the daemon kept their address, journal and presence, so the
+    route bar went on counting a buddy who was no longer one."""
+    app = gtk_app
+    win = app["win"]
+    node = "cd" * 32
+    cpath = str(app["home"] / "client/contacts.json")
+    allc = protocol.load_contacts(cpath)
+    allc["Ghost"] = {"node": node, "pubkey": "ee" * 32, "screen": "Ghost", "addr": "tcG"}
+    protocol.save_contacts(cpath, allc)
+    win.session.cache.ingest(node, node, 1, 1000, "things said")
+    win.session.cache.set_cursor(node, 5)
+
+    removed = []
+    monkeypatch.setattr(win, "daemon_remove", lambda n, on_done=None: removed.append(n))
+    monkeypatch.setattr(win.contacts, "_confirm_remove", lambda petname: True)
+
+    win.contacts.on_remove(None, "Ghost")
+
+    assert removed == [node], "remove never told the daemon, so they can still reach us"
+    assert "Ghost" not in protocol.load_contacts(cpath), "the buddy is still listed"
+    assert win.session.cache.messages(node) == [], "their history survived the removal"
+    assert win.session.cache.cursor(node) == 0, (
+        "the watermark survived: re-adding them replays the deleted conversation")
+
+
+def test_gui_block_keeps_the_message_history(gtk_app, monkeypatch):
+    """The deliberate counterpart: block stops someone, it does not erase them. Being
+    able to read what they said is often the reason to block rather than remove."""
+    app = gtk_app
+    win = app["win"]
+    node = "ef" * 32
+    win.session.cache.ingest(node, node, 1, 1000, "evidence")
+    monkeypatch.setattr(win.messages, "_confirm_block", lambda screen: True)
+    thread = {"conv": node, "node": node, "screen": "Eve", "is_room": False, "members": {}}
+    win.messages.threads[node] = thread
+    win.messages.selected = thread
+
+    win.messages.on_block()
+    pump(1)
+
+    assert [m["text"] for m in win.session.cache.messages(node)] == ["evidence"], (
+        "blocking deleted the transcript; block and remove must not be the same verb")
+    assert win.session.cache.is_muted(node), "block did not take effect locally"
+
+
 
 
 def test_gui_accepted_room_message_redraws_open_conversation(gtk_app, monkeypatch):

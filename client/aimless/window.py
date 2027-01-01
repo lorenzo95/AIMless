@@ -301,6 +301,24 @@ class AimlessWindow(Gtk.Window):
 
         run_async(worker, on_error=fail)
 
+    def daemon_remove(self, node, on_done=None):
+        """Best-effort full delete of a peer on the daemon: address, admission,
+        tunnel, presence entry, journal and attachments. Fire-and-forget like the
+        other daemon calls, but worth reporting - a daemon that has never seen this
+        peer is exactly the case where the local wipe still has to happen."""
+        def worker():
+            return self.session.client.remove_peer(node)
+
+        def fail(e):
+            self.activity.log(f"daemon remove failed: {e} - this device only")
+
+        def done(_r):
+            if on_done is not None:
+                on_done()
+
+        run_async(worker, on_done=done, on_error=fail)
+
+
 
     def surface_pending_requests(self):
         if getattr(self, "_request_open", False):

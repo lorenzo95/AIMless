@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -1190,4 +1191,266 @@ func TestTailcatForgetIsNotBlock(t *testing.T) {
 		t.Fatalf("SendMsg after re-invite: %v", err)
 	}
 	tcWaitPayload(t, delivered, "welcome back", 20*time.Second)
+}
+
+// tcPeerMapsLeft names every per-peer map on the transport that still holds an
+// entry for peerHex. Removing a buddy has to clear all of them: the path readings
+// and ping bookkeeping describe a relationship that no longer exists, and a held
+// address or dial slot would keep the daemon reaching for someone it forgot.
+func tcPeerMapsLeft(n *TailcatNode, peerHex string) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var left []string
+	if _, ok := n.addrs[peerHex]; ok {
+		left = append(left, "addrs")
+	}
+	if _, ok := n.admitted[peerHex]; ok {
+		left = append(left, "admitted")
+	}
+	if _, ok := n.conns[peerHex]; ok {
+		left = append(left, "conns")
+	}
+	if _, ok := n.clients[peerHex]; ok {
+		left = append(left, "clients")
+	}
+	if _, ok := n.connects[peerHex]; ok {
+		left = append(left, "connects")
+	}
+	if _, ok := n.awaitReply[peerHex]; ok {
+		left = append(left, "awaitReply")
+	}
+	if _, ok := n.paths[peerHex]; ok {
+		left = append(left, "paths")
+	}
+	if _, ok := n.pathStamp[peerHex]; ok {
+		left = append(left, "pathStamp")
+	}
+	if _, ok := n.pathAsked[peerHex]; ok {
+		left = append(left, "pathAsked")
+	}
+	if _, ok := n.pathPinging[peerHex]; ok {
+		left = append(left, "pathPinging")
+	}
+	return left
+}
+
+// tcWaitPathReading blocks until the transport holds a settled path reading for
+// peerHex. The reading is recorded by a background disco ping, so a test that
+// removes the peer while that ping is in flight leaves a goroutine free to write
+// the entry back after the purge - a flake, not a defect.
+func tcWaitPathReading(t *testing.T, n *TailcatNode, peerHex string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		n.mu.Lock()
+		_, read := n.paths[peerHex]
+		pinging := n.pathPinging[peerHex]
+		n.mu.Unlock()
+		if read && !pinging {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no settled path reading for %s after %s (reading=%v pinging=%v)",
+				shortHex(peerHex), timeout, read, pinging)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// TestTailcatRemovePurgesEverything is the remove-a-buddy promise, and the reason
+// remove is not forget: everything the daemon holds about the peer goes, including
+// their history, while their admission is revoked exactly as a decline does it.
+func TestTailcatRemovePurgesEverything(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+	// A Presence whose loop never runs: the question is only whether removing a
+	// buddy takes their entry with it, not whether the probe loop reaches them.
+	pres := NewPresence(mailA, time.Hour)
+
+	deliveredB := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { deliveredB <- p })
+	acked := make(chan uint64, 8)
+	mailA.SetOnAcked(func(to PeerID, seq uint64) { acked <- seq })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("before")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, deliveredB, "before", 20*time.Second)
+	select {
+	case <-acked:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timeout waiting for ACK")
+	}
+
+	// And one message the other way, so there is received history to erase as well.
+	deliveredA := make(chan []byte, 8)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { deliveredA <- p })
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("reply")); err != nil {
+		t.Fatalf("SendMsg b->a: %v", err)
+	}
+	tcWaitPayload(t, deliveredA, "reply", 20*time.Second)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	// A queued outbox entry no ACK will ever clear: only the purge can remove it.
+	box, err := mailA.boxFor(bHex)
+	if err != nil {
+		t.Fatalf("boxFor: %v", err)
+	}
+	qseq, err := box.journal.NextSeq()
+	if err != nil {
+		t.Fatalf("NextSeq: %v", err)
+	}
+	if err := box.journal.Queue(qseq, time.Now().UnixMilli(), []byte("queued, never sent")); err != nil {
+		t.Fatalf("Queue: %v", err)
+	}
+
+	tcWaitPathReading(t, nodeA, bHex, 10*time.Second)
+	pres.Touch(nodeB.Pub())
+
+	// Everything the removal has to undo must exist first, or the assertions
+	// below would prove nothing.
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("the buddy was not admitted before the removal")
+	}
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("no live tunnel before the removal")
+	}
+	if nodeA.addrFor(bHex) == "" {
+		t.Fatal("no dial address before the removal")
+	}
+	if msgs, _, _, err := mailA.History(bHex, 0); err != nil || len(msgs) != 1 {
+		t.Fatalf("history before removal = %d msgs, err %v", len(msgs), err)
+	}
+	if pending := box.journal.Pending(); len(pending) == 0 {
+		t.Fatal("no queued outbox entry before the removal")
+	}
+	if left := tcPeerMapsLeft(nodeA, bHex); len(left) == 0 {
+		t.Fatal("the transport holds no per-peer state before the removal")
+	}
+	if len(pres.Snapshot()) == 0 {
+		t.Fatal("presence holds no entry for the buddy before the removal")
+	}
+
+	if err := mailA.RemovePeer(nodeB.Pub()); err != nil {
+		t.Fatalf("RemovePeer: %v", err)
+	}
+
+	// Revoked exactly as a decline revokes: admission out, tunnel down, address gone.
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("remove left the peer admitted to dial us")
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("remove left the live tunnel open")
+	}
+	if left := tcPeerMapsLeft(nodeA, bHex); len(left) != 0 {
+		t.Fatalf("remove left transport state behind: %s", strings.Join(left, ", "))
+	}
+	// Presence and the mailbox are checked before anything that reads the peer's
+	// history: boxFor is lazy, so asking for history re-creates an empty mailbox for a
+	// peer who now holds no rows. The claim here is that the removal itself left
+	// nothing behind.
+	for _, e := range pres.Snapshot() {
+		if e.Key == bHex {
+			t.Fatal("remove left the presence entry behind")
+		}
+	}
+	// Buddies() is built from the mailbox map and is what the presence loop probes, so
+	// a mailbox left behind would put the pruned entry straight back.
+	for _, pub := range mailA.Buddies() {
+		if hex.EncodeToString(pub) == bHex {
+			t.Fatal("remove left the peer's mailbox in place")
+		}
+	}
+	// The history, journals and attachment chunks go too - that is the difference from
+	// forget.
+	if msgs, oldest, latest, err := mailA.History(bHex, 0); err != nil || len(msgs) != 0 {
+		t.Fatalf("history after removal = %d msgs (oldest %d latest %d), err %v", len(msgs), oldest, latest, err)
+	}
+	if pending := box.journal.Pending(); len(pending) != 0 {
+		t.Fatalf("queued journal entries survived the removal: %+v", pending)
+	}
+	for _, table := range peerKeyedTables {
+		if n := peerRowCount(t, mailA.db, table, bHex); n != 0 {
+			t.Fatalf("%s still holds %d rows for the removed peer", table, n)
+		}
+	}
+	// Removing is not blocking: nobody lands on the deny list.
+	if mailA.IsBlocked(nodeB.Pub()) {
+		t.Fatal("remove put the peer on the block list")
+	}
+	for _, b := range mailA.Blocked() {
+		if b == bHex {
+			t.Fatalf("remove put the peer on the block list: %v", mailA.Blocked())
+		}
+	}
+	cf, err := mailA.loadContactsFile()
+	if err != nil {
+		t.Fatalf("loadContactsFile: %v", err)
+	}
+	for _, c := range cf.Contacts {
+		if c == bHex {
+			t.Fatal("remove left the peer in the contact roster")
+		}
+	}
+	if _, ok := cf.Addrs[bHex]; ok {
+		t.Fatal("remove left the peer's dial address in contacts.json")
+	}
+	// Idempotent: a repeat removal must not error.
+	if err := mailA.RemovePeer(nodeB.Pub()); err != nil {
+		t.Fatalf("second RemovePeer: %v", err)
+	}
+}
+
+// TestTailcatForgetKeepsHistory pins the half that must NOT change: a decline
+// revokes access, it does not delete what was said. Only remove purges.
+func TestTailcatForgetKeepsHistory(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	delivered := make(chan []byte, 8)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("remembered")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, delivered, "remembered", 20*time.Second)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	msgs, _, _, err := mailA.History(bHex, 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("history before forget = %d msgs, err %v", len(msgs), err)
+	}
+	before := make(map[string]int, len(peerKeyedTables))
+	for _, table := range peerKeyedTables {
+		before[table] = peerRowCount(t, mailA.db, table, bHex)
+	}
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("forget stopped revoking the peer's admission")
+	}
+	kept, _, _, err := mailA.History(bHex, 0)
+	if err != nil {
+		t.Fatalf("History after Forget: %v", err)
+	}
+	if len(kept) != 1 || kept[0].Payload != base64.StdEncoding.EncodeToString([]byte("remembered")) {
+		t.Fatalf("forget changed the stored history: %+v", kept)
+	}
+	for _, table := range peerKeyedTables {
+		if got := peerRowCount(t, mailA.db, table, bHex); got != before[table] {
+			t.Fatalf("forget purged %s rows: %d -> %d (only RemovePeer may delete)", table, before[table], got)
+		}
+	}
 }

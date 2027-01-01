@@ -512,8 +512,17 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 }
 
 // ForgetPeer removes the peer from every transport registry: dial address, admitted
-// set and live session. Mail calls it for a declined request, where leaving the
-// address behind would mean we could still dial someone the user had just refused.
+// set, live session, and the per-peer path readings and bookkeeping behind them.
+// Mail calls it when a relationship is severed, where leaving anything behind would
+// mean either dialling someone the user just removed or showing a path label for a
+// peer the daemon no longer knows.
+//
+// Forgetting is total; evicting is not. evictConn keeps the path reading on purpose,
+// because a dropped tunnel says nothing about the relationship - the last transfer is
+// still the best answer the UI has, and it ages honestly via its timestamp. A
+// forgotten peer has no relationship to describe, so the reading goes with it, along
+// with the ping slots and the dial attempt slot that only make sense for a peer we
+// still intend to reach.
 func (t *TailcatNode) ForgetPeer(id PeerID) {
 	peerHex := hex.EncodeToString(id)
 	t.mu.Lock()
@@ -521,6 +530,12 @@ func (t *TailcatNode) ForgetPeer(id PeerID) {
 	conn := t.conns[peerHex]
 	delete(t.addrs, peerHex)
 	delete(t.admitted, peerHex)
+	delete(t.connects, peerHex)
+	delete(t.awaitReply, peerHex)
+	delete(t.paths, peerHex)
+	delete(t.pathStamp, peerHex)
+	delete(t.pathAsked, peerHex)
+	delete(t.pathPinging, peerHex)
 	t.mu.Unlock()
 	// Outside the lock, exactly as in SetAdmittedPeers: DisconnectClient takes a
 	// tailcat lock, and closing the conn re-enters through evictConn.
@@ -531,7 +546,7 @@ func (t *TailcatNode) ForgetPeer(id PeerID) {
 		}
 	}
 	t.evictConn(peerHex, conn)
-	t.logger.Printf("tailcat: forgot %s - address, admission and session dropped", shortHex(peerHex))
+	t.logger.Printf("tailcat: forgot %s - address, admission, session and path state dropped", shortHex(peerHex))
 }
 
 func (t *TailcatNode) addrFor(peerHex string) string {

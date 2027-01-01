@@ -216,6 +216,8 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.handleBlock(conn, req, false)
 	case "forget":
 		s.handleForget(conn, req)
+	case "remove":
+		s.handleRemove(conn, req)
 	case "setpeers":
 		s.handleSetPeers(conn, req)
 	case "setrelay":
@@ -522,6 +524,28 @@ func (s *APIServer) handleForget(conn *apiConn, req apiMessage) {
 		return
 	}
 	s.replyReq(conn, req, apiMessage{Op: "forgotten", To: req.To})
+}
+
+// handleRemove is the API half of removing a buddy: unlike forget, which is the
+// revoke in a declined request and keeps the peer's mail, remove erases everything the
+// daemon holds about them - journals, attachments, presence - as well as revoking
+// admission. It never touches the block list, so removing and re-adding is a clean
+// restart rather than a punishment that has to be undone.
+func (s *APIServer) handleRemove(conn *apiConn, req apiMessage) {
+	keyBytes, err := hex.DecodeString(req.To)
+	if err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "bad key hex: " + err.Error()})
+		return
+	}
+	if len(keyBytes) != ed25519.PublicKeySize {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: fmt.Sprintf("key must be %d hex chars", 2*ed25519.PublicKeySize)})
+		return
+	}
+	if err := s.mail.RemovePeer(ed25519.PublicKey(keyBytes)); err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "remove failed: " + err.Error()})
+		return
+	}
+	s.replyReq(conn, req, apiMessage{Op: "removed", To: req.To})
 }
 
 func (s *APIServer) reply(conn *apiConn, msg apiMessage) {

@@ -509,3 +509,62 @@ func TestAPIForgetOp(t *testing.T) {
 		t.Fatalf("forget unknown peer op = %s, want forgotten", resp.Op)
 	}
 }
+
+// TestAPIRemoveOp pins the dispatch of the new purge op: "remove" must reach
+// Mail.RemovePeer and answer "removed", must not fall through to the block handler,
+// and must reject a malformed key exactly as forget does. The substance of the purge
+// is covered by the tailcat removal test.
+func TestAPIRemoveOp(t *testing.T) {
+	_, _, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	pub := randomPub(t)
+	pubHex := hex.EncodeToString(pub)
+
+	client.send(t, apiMessage{Op: "watch", To: pubHex, Addr: "tcFAKE"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "watching" {
+		t.Fatalf("op = %s, want watching", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "send", To: pubHex, Payload: base64.StdEncoding.EncodeToString([]byte("last words"))})
+	if resp := client.read(t, 5*time.Second); resp.Op != "queued" {
+		t.Fatalf("op = %s, want queued", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "remove", To: pubHex})
+	resp := client.read(t, 5*time.Second)
+	if resp.Op != "removed" {
+		t.Fatalf("op = %s, want removed (not routed to block/unblock)", resp.Op)
+	}
+	if resp.To != pubHex {
+		t.Fatalf("removed reply to = %s, want %s", resp.To, pubHex)
+	}
+	// The queued journal entry is gone with the peer: that is what remove promises
+	// over forget.
+	client.send(t, apiMessage{Op: "history", From: pubHex})
+	resp = client.read(t, 5*time.Second)
+	if resp.Op != "history" {
+		t.Fatalf("op = %s, want history", resp.Op)
+	}
+	if len(resp.Msgs) != 0 || resp.Latest != 0 {
+		t.Fatalf("history after remove = %d msgs (latest %d), want empty", len(resp.Msgs), resp.Latest)
+	}
+	// Removing is not blocking.
+	client.send(t, apiMessage{Op: "blocklist"})
+	for _, b := range client.read(t, 5*time.Second).Blocked {
+		if b == pubHex {
+			t.Fatal("remove put the peer on the block list")
+		}
+	}
+	// A repeat removal answers rather than erroring.
+	client.send(t, apiMessage{Op: "remove", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "removed" {
+		t.Fatalf("second remove op = %s, want removed", resp.Op)
+	}
+	// Validation is the same as forget's: bad hex and a short key are refused.
+	client.send(t, apiMessage{Op: "remove", To: "not-hex"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "bad key hex") {
+		t.Fatalf("bad hex remove = %+v, want a bad key hex error", resp)
+	}
+	client.send(t, apiMessage{Op: "remove", To: strings.Repeat("ab", 10)})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "key must be 64 hex chars") {
+		t.Fatalf("short key remove = %+v, want a key length error", resp)
+	}
+}

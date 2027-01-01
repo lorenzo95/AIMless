@@ -292,6 +292,49 @@ class Store:
             self.conn.execute("DELETE FROM read_marks WHERE conv=?", (conv,))
             self.conn.commit()
 
+    def drop_peer(self, node: str, attachments_root: str = None) -> dict:
+        """Delete everything this device holds about one peer.
+
+        The storage half of "remove": their direct conversation and messages, read
+        mark, sync watermark, delivery records, any unanswered request from them and
+        the mute or blocked-screen remnant left by a previous block. Dropping the
+        watermark is deliberate - a re-added peer is a new relationship and must not
+        resume halfway through the old stream - but it only stays erased while the
+        daemon's own journal for that peer is purged as well, otherwise the next
+        fetch replays it. That half lives in the daemon.
+
+        Rooms are left alone. A room's history belongs to everyone in its roster, so
+        deleting one contact must not destroy a conversation the others are still in.
+        """
+        gone = {"messages": 0, "attachments": 0}
+        root = os.path.realpath(attachments_root) if attachments_root else None
+        with self._lock:
+            if root:
+                for (att,) in self.conn.execute(
+                        "SELECT attachment FROM messages WHERE conv=? AND attachment IS NOT NULL",
+                        (node,)):
+                    if self._unlink_attachment(att, root):
+                        gone["attachments"] += 1
+            cur = self.conn.execute("DELETE FROM messages WHERE conv=?", (node,))
+            gone["messages"] = cur.rowcount
+            for table, column in (("conversations", "id"), ("read_marks", "conv"),
+                                  ("watermark", "peer"), ("deliveries", "node"),
+                                  ("pending", "node"), ("blocked_screens", "node"),
+                                  ("muted_nodes", "node")):
+                self.conn.execute("DELETE FROM {} WHERE {}=?".format(table, column), (node,))
+            self.conn.commit()
+        if root:
+            # The directory is theirs alone (one per conversation), so it goes too -
+            # but only if it is genuinely inside the attachments tree and now empty.
+            try:
+                d = os.path.realpath(os.path.join(root, node))
+                if d.startswith(root + os.sep) and os.path.isdir(d) and not os.listdir(d):
+                    os.rmdir(d)
+            except OSError:
+                pass
+        return gone
+
+
     def prune_history(self, max_age_days: int, now_ms: int = None,
                       attachments_root: str = None) -> dict:
         """Drop stored history older than ``max_age_days``, and its files.

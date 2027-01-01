@@ -14,8 +14,9 @@ from . import MIN_DAEMON_BUILD, protocol
 from . import __version__ as client_version
 from .daemon import DaemonError
 from .relay import net_label, short_address
-from .uibase import (C, _presence_state, _self_state, clear_children, contacts_path,
-                     run_async, scroll_to_bottom)
+from .uibase import (C, _presence_state, _self_state, attachments_dir, clear_children,
+                     contacts_path, run_async, scroll_to_bottom)
+
 
 
 class ContactsView(Gtk.Box):
@@ -232,8 +233,12 @@ class ContactsView(Gtk.Box):
                                 text=f"Remove {petname}?",
                                 buttons=Gtk.ButtonsType.OK_CANCEL)
         dlg.format_secondary_text(
-            "This removes them from your list on this device. They can still send to you "
-            "and will prompt you again if they do.")
+            "This deletes the buddy, the whole message history with them and their "
+            "files, on this device and on the daemon, and revokes the address they use "
+            "to reach you. It cannot be undone. Group chats you share are kept, since "
+            "that history belongs to the others too; use Block to stop someone reaching "
+            "you while keeping the record.")
+
         dlg.set_default_response(Gtk.ResponseType.CANCEL)
         resp = dlg.run()
         dlg.destroy()
@@ -243,11 +248,20 @@ class ContactsView(Gtk.Box):
         if not self._confirm_remove(petname):
             return
         allc = protocol.load_contacts(contacts_path())
+        node = (allc.get(petname) or {}).get("node") or ""
         allc.pop(petname, None)
         protocol.save_contacts(contacts_path(), allc)
+        if node:
+            # The local wipe happens first and unconditionally. The daemon call can
+            # fail - an older daemon, one already stopped, one that never heard of
+            # them - and a "removed" buddy whose transcript is still readable on this
+            # device is the bug, not an acceptable fallback.
+            self.app.session.cache.drop_peer(node, attachments_root=attachments_dir())
+            self.app.daemon_remove(node)
         self.add_status.set_text(f"removed {petname}")
         self.refresh()
         self.app.messages.sync_sidebar()
+
 
     def on_unblock(self, btn, node):
         self.app.session.cache.unmute(node)

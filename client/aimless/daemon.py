@@ -16,6 +16,8 @@ RESPONSE_MAP = {
     "block": "blocked",
     "unblock": "unblocked",
     "forget": "forgotten",
+    "remove": "removed",
+
 
     "setpeers": "peers",
     "setrelay": "relay",
@@ -330,6 +332,18 @@ class Client:
         the client-side decline still stands on its own.
         """
         return self.daemon.request("forget", to=node_hex)
+
+    def remove_peer(self, node_hex: str) -> dict:
+        """Delete everything the daemon holds about a peer: its dial address and
+        admission, its live tunnel, its presence entry, its journal and its stored
+        attachment chunks.
+
+        This is what "remove" means. It is deliberately distinct from `forget`,
+        which revokes reachability but keeps the mail - declining an invitation is
+        not the same decision as erasing a conversation you actually had.
+        """
+        return self.daemon.request("remove", to=node_hex)
+
 
     def blocklist(self) -> list:
         return self.daemon.request("blocklist", timeout=3).get("blocked", [])

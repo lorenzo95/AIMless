@@ -98,6 +98,21 @@ func (p *Presence) Touch(pub ed25519.PublicKey) {
 	p.keyFor(pub).lastSeen = time.Now()
 }
 
+// ForgetPeer drops everything the tracker holds about one peer: what we last heard
+// from them, what we last said to them and the liveness clock behind both. Removing
+// a buddy calls it, because a reading about a relationship that no longer exists is
+// not state worth keeping, and the probe loop would go on ticking an entry nobody
+// can reach.
+//
+// Revoking admission and blocking deliberately do not call it: a block only hides
+// the entry from the snapshot (see Snapshot), and a decline is expected to be
+// reversible, so both leave the tracker alone.
+func (p *Presence) ForgetPeer(peerHex string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.peers, peerHex)
+}
+
 func (p *Presence) OnProbe(pub ed25519.PublicKey, seq uint64) {
 	p.Touch(pub)
 }
