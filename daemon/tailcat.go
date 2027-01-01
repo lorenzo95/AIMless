@@ -511,6 +511,29 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 	}
 }
 
+// ForgetPeer removes the peer from every transport registry: dial address, admitted
+// set and live session. Mail calls it for a declined request, where leaving the
+// address behind would mean we could still dial someone the user had just refused.
+func (t *TailcatNode) ForgetPeer(id PeerID) {
+	peerHex := hex.EncodeToString(id)
+	t.mu.Lock()
+	np, wasAdmitted := t.admitted[peerHex]
+	conn := t.conns[peerHex]
+	delete(t.addrs, peerHex)
+	delete(t.admitted, peerHex)
+	t.mu.Unlock()
+	// Outside the lock, exactly as in SetAdmittedPeers: DisconnectClient takes a
+	// tailcat lock, and closing the conn re-enters through evictConn.
+	if wasAdmitted {
+		t.allowed.Remove(np)
+		if t.server != nil {
+			t.server.DisconnectClient(np)
+		}
+	}
+	t.evictConn(peerHex, conn)
+	t.logger.Printf("tailcat: forgot %s - address, admission and session dropped", shortHex(peerHex))
+}
+
 func (t *TailcatNode) addrFor(peerHex string) string {
 	t.mu.Lock()
 	addr := t.addrs[peerHex]

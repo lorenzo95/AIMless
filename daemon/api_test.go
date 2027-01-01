@@ -470,3 +470,42 @@ func TestAPIBroadcastDoesNotBlockNewClients(t *testing.T) {
 	}
 	t.Fatal("a stuck reader kept new clients from being served")
 }
+
+// TestAPIForgetOp pins the dispatch and nothing more - the substance is covered by
+// the tailcat admission tests. It exists because a "forget" case that falls through
+// to the block handler would silently unblock the peer instead of revoking them,
+// which is exactly the kind of typo a switch statement hides.
+func TestAPIForgetOp(t *testing.T) {
+	_, _, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	pub := randomPub(t)
+	pubHex := hex.EncodeToString(pub)
+
+	client.send(t, apiMessage{Op: "watch", To: pubHex, Addr: "tcFAKE"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "watching" {
+		t.Fatalf("op = %s, want watching", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "forget", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "forgotten" {
+		t.Fatalf("op = %s, want forgotten (not routed to block/unblock)", resp.Op)
+	}
+	// Revoking is not blocking: the deny list must stay untouched, or a later
+	// invite the user actually accepted would need an unblock they never asked for.
+	client.send(t, apiMessage{Op: "blocklist"})
+	resp := client.read(t, 5*time.Second)
+	for _, b := range resp.Blocked {
+		if b == pubHex {
+			t.Fatal("forget put the peer on the block list")
+		}
+	}
+	// A decline can arrive for a peer the daemon never admitted; both repeat and
+	// unknown-peer forgets must answer rather than error.
+	client.send(t, apiMessage{Op: "forget", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "forgotten" {
+		t.Fatalf("second forget op = %s, want forgotten", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "forget", To: hex.EncodeToString(randomPub(t))})
+	if resp := client.read(t, 5*time.Second); resp.Op != "forgotten" {
+		t.Fatalf("forget unknown peer op = %s, want forgotten", resp.Op)
+	}
+}

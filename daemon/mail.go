@@ -263,6 +263,49 @@ func (m *Mail) RememberAddr(pub ed25519.PublicKey, addr string) error {
 	return nil
 }
 
+// Forget drops a peer from the daemon's registry: no dial address, no admission.
+// It is the revoke half of a declined request, so that saying no to someone
+// leaves them unreachable rather than merely unmessaged.
+//
+// Deliberately not Block. Nothing touches the block list, so a later invite that
+// the user actually consented to admits them again with no unblocking step.
+// Their mail rows stay: deciding who may connect is a different question from
+// deleting what they once sent.
+func (m *Mail) Forget(pub ed25519.PublicKey) error {
+	peerHex := hex.EncodeToString(pub)
+	cf, err := m.loadContactsFile()
+	if err != nil {
+		return err
+	}
+	_, hadAddr := cf.Addrs[peerHex]
+	kept := make([]string, 0, len(cf.Contacts))
+	removed := false
+	for _, c := range cf.Contacts {
+		if c == peerHex {
+			removed = true
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if !hadAddr && !removed {
+		return nil // never known: nothing to revoke
+	}
+	cf.Contacts = kept
+	delete(cf.Addrs, peerHex)
+	if err := m.persistContacts(cf); err != nil {
+		return err
+	}
+	// The transport forgets the peer outright - address, admission and session -
+	// which is more than a block does: a declined peer must not stay dialable. Then
+	// the projection republishes the admitted set without them.
+	if n := m.nodeRef(); n != nil {
+		n.ForgetPeer(pub)
+	}
+	m.syncAdmission()
+
+	return nil
+}
+
 type blockedFile struct {
 	Blocked []string `json:"blocked"`
 }

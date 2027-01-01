@@ -277,6 +277,19 @@ class AimlessWindow(Gtk.Window):
 
         run_async(worker, on_done=done, on_error=fail)
 
+    def daemon_forget(self, node):
+        """Best-effort revoke of a peer's admission after a decline. Fire-and-forget:
+        a daemon without the op still leaves the client-side decline standing, so a
+        failure is worth mentioning and nothing more."""
+        def worker():
+            return self.session.client.forget(node)
+
+        def fail(e):
+            self.activity.log(f"daemon forget failed: {e} - client-side only")
+
+        run_async(worker, on_error=fail)
+
+
     def surface_pending_requests(self):
         if getattr(self, "_request_open", False):
             return GLib.SOURCE_REMOVE
@@ -323,10 +336,16 @@ class AimlessWindow(Gtk.Window):
             self.daemon_block_set(req["node"], blocked=True, on_done=self.contacts.refresh)
             self.activity.log(f"blocked {req.get('screen') or req['node'][:8]}")
         else:
-            # Deny is a one-time soft decline: this request is discarded and the
-            # sender stays a stranger, so their next message re-prompts. Block is
-            # the persistent option.
+            # Deny used to be a line in the activity log. The peer stayed able to
+            # reach us, because reachability had been granted when the roster
+            # arrived and nothing here took it back, so "stays a stranger" was not
+            # true. Withdrawing admission is what makes it true - and deliberately
+            # not a block, so a genuine later invite restores them with no unblocking
+            # step. On Yggdrasil the transport cannot enforce reachability, so there
+            # this only removes them from the registry.
+            self.daemon_forget(req["node"])
             self.activity.log(f"denied {req.get('screen') or req['node'][:8]}")
+
         GLib.idle_add(self.surface_pending_requests)
         return GLib.SOURCE_REMOVE
 

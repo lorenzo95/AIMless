@@ -750,6 +750,46 @@ def test_gui_denying_an_invitation_admits_nobody(gtk_app, monkeypatch):
     pump(1)
     assert admitted == [], "a denied invitation still admitted the room"
 
+def test_gui_denying_withdraws_admission(gtk_app, monkeypatch):
+    """Deny has to revoke reachability, not merely discard the message. The peer
+    was admitted before the dialog ever appeared, so a decline that only logged
+    left them able to dial us forever."""
+    win = gtk_app["win"]
+    called = []
+    monkeypatch.setattr(win.session.client, "forget", lambda node: called.append(node))
+    stranger = "ef" * 32
+    win.session.cache.add_pending({"node": stranger, "pubkey": "ff" * 32, "screen": "Mallory",
+                                   "conv": None, "members": [], "seq": 1, "ts": 1000,
+                                   "text": "hi there"})
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.REJECT)
+    win.surface_pending_requests()
+    pump(1)
+    assert called == [stranger], "deny left the peer admitted to the daemon"
+    # A decline is still not a block: the deny list must stay untouched, so a real
+    # invite later can restore them without an unblocking step.
+    assert not win.session.cache.is_muted(stranger), "Deny is a decline, not a mute"
+
+
+def test_gui_denying_survives_a_daemon_without_forget(gtk_app, monkeypatch):
+    """Older daemons reject the op. The decline must still be recorded and must not
+    raise on the UI thread - the client-side behaviour is the fallback."""
+    from aimless.daemon import DaemonError
+
+    win = gtk_app["win"]
+
+    def no_forget(node):
+        raise DaemonError("unknown op: forget")
+
+    monkeypatch.setattr(win.session.client, "forget", no_forget)
+    stranger = "fe" * 32
+    win.session.cache.add_pending({"node": stranger, "pubkey": "ee" * 32, "screen": "Spam",
+                                   "conv": None, "members": [], "seq": 1, "ts": 1000,
+                                   "text": "buy stuff"})
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.REJECT)
+    win.surface_pending_requests()
+    pump(1)
+    assert not win.session.cache.pending(), "the decline was not recorded"
+
 
 
 def test_gui_accepted_room_message_redraws_open_conversation(gtk_app, monkeypatch):

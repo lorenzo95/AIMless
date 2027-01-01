@@ -99,6 +99,15 @@ type Transport interface {
 	// widens or narrows the set on its own. Yggdrasil has no admission concept
 	// and ignores it, which is why blocking there stays mail-layer only.
 	SetAdmittedPeers(ids []PeerID)
+	// ForgetPeer removes every trace of a peer from the transport: its dial address,
+	// its admission and any live session. This is deliberately separate from
+	// SetAdmittedPeers, because the two revocations mean different things. Blocking
+	// withdraws reachability while keeping the record, so unblocking restores a
+	// working relationship with no new invite; forgetting is what a declined request
+	// does, and it must leave nothing behind, or we would keep dialing someone the
+	// user said no to. Yggdrasil has no addresses to forget and ignores it.
+	ForgetPeer(id PeerID)
+
 	// SetRelay persists a new DERP relay configuration (tailcat) and returns
 	// the current address. The new relay applies on the next daemon restart —
 	// changing the relay changes the address, so invites go stale. Yggdrasil

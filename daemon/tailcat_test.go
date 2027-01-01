@@ -1109,3 +1109,85 @@ func TestPathsFromStatusDistinguishesDirectAndRelay(t *testing.T) {
 		t.Fatal("an empty status must report no paths")
 	}
 }
+
+// TestTailcatForgetRevokesAdmission is the revoke half of a declined request.
+// Denying someone used to leave them able to reach us, because the roster had
+// already registered them before the dialog ever appeared. Forget removes the
+// address and the admission and drops the session, so "deny" finally means
+// unreachable rather than merely unread.
+func TestTailcatForgetRevokesAdmission(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("before")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, delivered, "before", 20*time.Second)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) || !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("the buddy was not reachable before the forget")
+	}
+
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("forget left the peer admitted to dial us")
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("forget left the live tunnel open")
+	}
+	if nodeA.addrFor(bHex) != "" {
+		t.Fatal("forget left the dial address behind")
+	}
+	// Idempotent: a repeat decline must not error.
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("second Forget: %v", err)
+	}
+}
+
+// TestTailcatForgetIsNotBlock keeps the distinction that makes Forget usable as a
+// decline: it must not enter the deny list, or changing your mind would require an
+// unblock the user never asked for.
+func TestTailcatForgetIsNotBlock(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if mailA.IsBlocked(nodeB.Pub()) {
+		t.Fatal("forget added the peer to the block list")
+	}
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("forget left the peer admitted")
+	}
+	// A properly consented invite brings them straight back, no unblock needed.
+	if err := mailA.RememberAddr(nodeB.Pub(), nodeB.Address()); err != nil {
+		t.Fatalf("RememberAddr after forget: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("a re-invite after forget did not restore admission")
+	}
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("welcome back")); err != nil {
+		t.Fatalf("SendMsg after re-invite: %v", err)
+	}
+	tcWaitPayload(t, delivered, "welcome back", 20*time.Second)
+}

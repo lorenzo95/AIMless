@@ -15,6 +15,8 @@ RESPONSE_MAP = {
     "send": "queued",
     "block": "blocked",
     "unblock": "unblocked",
+    "forget": "forgotten",
+
     "setpeers": "peers",
     "setrelay": "relay",
     "sendfile": "queued",
@@ -316,6 +318,18 @@ class Client:
 
     def unblock(self, node_hex: str) -> dict:
         return self.daemon.request("unblock", to=node_hex)
+
+
+    def forget(self, node_hex: str) -> dict:
+        """Withdraw a peer's dial address and admission outright, without adding it
+        to the block list. This is what a declined request is meant to mean: the
+        peer stops being able to reach us at all, and a later invite the user
+        genuinely accepts lets them back in with no unblocking step.
+
+        Older daemons do not know the op; callers must treat that as a no-op, since
+        the client-side decline still stands on its own.
+        """
+        return self.daemon.request("forget", to=node_hex)
 
     def blocklist(self) -> list:
         return self.daemon.request("blocklist", timeout=3).get("blocked", [])

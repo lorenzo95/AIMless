@@ -48,6 +48,10 @@ func (y *YggNode) AddPeerAddr(id PeerID, addr string) {}
 // interface contract rather than a silent approximation.
 func (y *YggNode) SetAdmittedPeers(ids []PeerID) {}
 
+// ForgetPeer is a no-op for Yggdrasil: there is no dial address held for a peer and
+// no admission to withdraw, so the contacts removal in Mail is the whole revoke.
+func (y *YggNode) ForgetPeer(id PeerID) {}
+
 // PeerPaths is not meaningful for Yggdrasil: there is no relay-vs-direct notion
 // per peer, the mesh routes by node key. nil keeps "paths" out of the status
 // reply, so clients can read its absence as "this transport does not tell".

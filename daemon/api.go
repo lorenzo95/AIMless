@@ -214,6 +214,8 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.handleBlock(conn, req, true)
 	case "unblock":
 		s.handleBlock(conn, req, false)
+	case "forget":
+		s.handleForget(conn, req)
 	case "setpeers":
 		s.handleSetPeers(conn, req)
 	case "setrelay":
@@ -499,6 +501,27 @@ func (s *APIServer) handleBlock(conn *apiConn, req apiMessage, block bool) {
 	} else {
 		s.replyReq(conn, req, apiMessage{Op: "unblocked", To: req.To})
 	}
+}
+
+// handleForget is the revoke half of a declined request: the peer loses its dial
+// address and its admission, so it can no longer reach us at all. Unlike block it
+// leaves the block list untouched, so a properly consented invite lets them back
+// in without an unblocking step.
+func (s *APIServer) handleForget(conn *apiConn, req apiMessage) {
+	keyBytes, err := hex.DecodeString(req.To)
+	if err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "bad key hex: " + err.Error()})
+		return
+	}
+	if len(keyBytes) != ed25519.PublicKeySize {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: fmt.Sprintf("key must be %d hex chars", 2*ed25519.PublicKeySize)})
+		return
+	}
+	if err := s.mail.Forget(ed25519.PublicKey(keyBytes)); err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "forget failed: " + err.Error()})
+		return
+	}
+	s.replyReq(conn, req, apiMessage{Op: "forgotten", To: req.To})
 }
 
 func (s *APIServer) reply(conn *apiConn, msg apiMessage) {
