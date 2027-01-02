@@ -795,6 +795,22 @@ func (m *Mail) Blocked() []string {
 	return m.sortedBlockedLocked()
 }
 
+// StreamPeers lists every peer this daemon holds a journal for, whether or not the
+// user ever added them. A stranger's message is journalled on arrival, and a client
+// that asks only about its own contacts never learns it exists: the mail sits there
+// unread forever. Reporting the streams is what lets the app drain one it did not know
+// about and raise a contact request for it.
+func (m *Mail) StreamPeers() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.boxes))
+	for peerHex := range m.boxes {
+		out = append(out, peerHex)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (m *Mail) SendProbe(to ed25519.PublicKey) error {
 	m.mu.Lock()
 	m.probeSeq++

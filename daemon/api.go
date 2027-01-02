@@ -48,28 +48,33 @@ type apiMessage struct {
 	PeerList []string     `json:"peer_list,omitempty"`
 	// DefaultPeers is the built-in list, so the client can offer to restore
 	// it when the configured one is empty or broken.
-	DefaultPeers    []string          `json:"default_peers,omitempty"`
-	Added           []string          `json:"added,omitempty"`
-	Removed         []string          `json:"removed,omitempty"`
-	Failed          map[string]string `json:"failed,omitempty"`
-	MTU             int               `json:"mtu,omitempty"`
-	Build           string            `json:"build,omitempty"`
-	Transport       string            `json:"transport,omitempty"`
-	Msgs            []historyMsg      `json:"msgs,omitempty"`
-	Oldest          uint64            `json:"oldest,omitempty"`
-	Latest          uint64            `json:"latest,omitempty"`
-	Presence        []presenceEntry   `json:"presence,omitempty"`
-	Blocked         []string          `json:"blocked,omitempty"`
-	Type            string            `json:"type,omitempty"`
-	Transfers       []AttachPending   `json:"transfers,omitempty"`
-	Chunks          []attachEntry     `json:"chunks,omitempty"`
-	Tid             string            `json:"tid,omitempty"`
-	Relay           RelayConfig       `json:"relay,omitempty"`
-	Region          RegionInfo        `json:"region,omitempty"`
-	Regions         []RegionInfo      `json:"regions,omitempty"`
-	Paths           []peerPath        `json:"paths,omitempty"`
-	Refused         []refusedPeer     `json:"refused,omitempty"`
-	RestartRequired bool              `json:"restart_required,omitempty"`
+	DefaultPeers []string          `json:"default_peers,omitempty"`
+	Added        []string          `json:"added,omitempty"`
+	Removed      []string          `json:"removed,omitempty"`
+	Failed       map[string]string `json:"failed,omitempty"`
+	MTU          int               `json:"mtu,omitempty"`
+	Build        string            `json:"build,omitempty"`
+	Transport    string            `json:"transport,omitempty"`
+	Msgs         []historyMsg      `json:"msgs,omitempty"`
+	Oldest       uint64            `json:"oldest,omitempty"`
+	Latest       uint64            `json:"latest,omitempty"`
+	Presence     []presenceEntry   `json:"presence,omitempty"`
+	Blocked      []string          `json:"blocked,omitempty"`
+	Type         string            `json:"type,omitempty"`
+	Transfers    []AttachPending   `json:"transfers,omitempty"`
+	Chunks       []attachEntry     `json:"chunks,omitempty"`
+	Tid          string            `json:"tid,omitempty"`
+	Relay        RelayConfig       `json:"relay,omitempty"`
+	Region       RegionInfo        `json:"region,omitempty"`
+	Regions      []RegionInfo      `json:"regions,omitempty"`
+	Paths        []peerPath        `json:"paths,omitempty"`
+	Refused      []refusedPeer     `json:"refused,omitempty"`
+	// Streams lists peers whose journal this daemon holds, added or not. Without it a
+	// client only ever asks about the people it already knows, and a stranger's message
+	// sits journalled forever.
+	Streams []string `json:"streams,omitempty"`
+
+	RestartRequired bool `json:"restart_required,omitempty"`
 }
 
 // apiConn is one client connection.
@@ -193,6 +198,7 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 			Regions:      regions,
 			Paths:        s.node.PeerPaths(),
 			Refused:      s.node.RefusedPeers(),
+			Streams:      s.mail.StreamPeers(),
 		})
 	case "send":
 		s.handleSend(conn, req)

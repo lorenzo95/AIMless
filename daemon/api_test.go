@@ -735,3 +735,39 @@ func TestAPIStatusOmitsRefusedWithoutAny(t *testing.T) {
 		t.Fatalf("status carried a refused list with nothing in it: %s", line)
 	}
 }
+
+// TestAPIStatusListsUnaddedPeersAsStreams pins the fix for a delivered message that
+// never appeared anywhere: the mail was journalled, but a client that asks only about
+// its own contacts never requested that stream, so it sat there unread forever.
+func TestAPIStatusListsUnaddedPeersAsStreams(t *testing.T) {
+	_, _, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	pub := randomPub(t)
+	pubHex := hex.EncodeToString(pub)
+
+	client.send(t, apiMessage{Op: "status"})
+	resp := client.read(t, 5*time.Second)
+	for _, s := range resp.Streams {
+		if s == pubHex {
+			t.Fatal("a peer we never heard from was reported as a stream")
+		}
+	}
+
+	// Hearing from someone is not the same as adding them: this creates a journal for
+	// a peer who is not a contact, which is exactly the invisible-mail case.
+	client.send(t, apiMessage{Op: "watch", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "watching" {
+		t.Fatalf("watch op = %s, want watching", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "status"})
+	resp = client.read(t, 5*time.Second)
+	found := false
+	for _, s := range resp.Streams {
+		if s == pubHex {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("status omitted a peer whose journal we hold: %v", resp.Streams)
+	}
+}

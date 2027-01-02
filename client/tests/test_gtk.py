@@ -3949,3 +3949,28 @@ def test_gui_update_preferences_rows(gtk_app, monkeypatch):
         assert win.prefs.get("update_last_checked") or win._update_busy
     finally:
         dlg.destroy()
+
+
+def test_catchup_asks_about_journals_for_peers_we_never_added(gtk_app, monkeypatch):
+    """The missing link that made a delivered message invisible. The daemon journalled
+    it, but the periodic poll built its fetch list from the threads it already had, so
+    a peer nobody added was never asked about - no fetch, no request, no thread."""
+    app = gtk_app
+    win = app["win"]
+    stranger = "ef" * 32
+    asked = []
+    monkeypatch.setattr(app["session"].client, "streams", lambda: [stranger])
+    real_fetch = app["session"].sync.fetch
+
+    def spy(peers):
+        asked.append(set(peers))
+        return real_fetch(peers)
+
+    monkeypatch.setattr(app["session"].sync, "fetch", spy)
+
+    win.messages.catchup_unread()
+    pump(2)
+
+    assert asked, "the catch-up poll never ran"
+    assert stranger in asked[-1], "the poll never asked about the unknown journal"
+

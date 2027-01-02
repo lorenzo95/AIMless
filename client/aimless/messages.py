@@ -622,7 +622,17 @@ class MessagesView(Gtk.Box):
             peers.update(nodes)
 
         def worker():
-            return session.sync.fetch(peers)
+            known = set(peers)
+            # Journals the daemon holds for peers we never added. A stranger's message
+            # is stored on arrival, so a poll that asks only about its own threads
+            # would never fetch it - which is exactly how a delivered message stayed
+            # invisible. Fetching it is what makes the contact request possible.
+            try:
+                known.update(session.client.streams())
+            except DaemonError:
+                pass
+            return session.sync.fetch(known)
+
 
         def done(hists):
             self._catchup_busy = False

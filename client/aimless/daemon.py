@@ -370,6 +370,16 @@ class Client:
     def blocklist(self) -> list:
         return self.daemon.request("blocklist", timeout=3).get("blocked", [])
 
+    def streams(self) -> list:
+        """Node keys the daemon holds a journal for, added to the contact list or not.
+
+        A stranger's message is journalled on arrival, so this is how the app learns a
+        conversation exists that it was never told about. Without it the catch-up poll
+        only asks about threads it already has, and unseen mail is never fetched.
+        """
+        return self.daemon.request("status", timeout=5).get("streams") or []
+
+
     def send(self, buddy_client_hex: str, buddy_node_hex: str, text: str, ts: int) -> dict:
         from . import protocol
         payload = protocol.seal_message(self.identity, buddy_client_hex, text, ts,
