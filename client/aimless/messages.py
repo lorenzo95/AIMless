@@ -780,7 +780,8 @@ class MessagesView(Gtk.Box):
                 elif acked:
                     status.set_text(f"• {acked}/{total} delivered")
                 else:
-                    status.set_text("• sending…")
+                    status.set_text("• waiting")
+
                 box.pack_start(status, False, False, 0)
                 self._bubble_status[msg["id"]] = status
         if stamp:

@@ -56,6 +56,14 @@ class ContactsView(Gtk.Box):
         add_box.pack_start(self.add_status, False, False, 0)
         add_frame.add(add_box)
         self.pack_start(add_frame, False, False, 0)
+        refused_frame = Gtk.Frame(label="Trying to reach you - not added")
+        self.refused_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.refused_box.set_border_width(10)
+        refused_frame.add(self.refused_box)
+        self.refused_frame = refused_frame
+        refused_frame.hide()
+        self.pack_start(refused_frame, False, False, 0)
+
 
         list_frame = Gtk.Frame(label="Buddies")
         self.buddy_scroll = Gtk.ScrolledWindow()
@@ -146,18 +154,84 @@ class ContactsView(Gtk.Box):
                 blocked = set(self.app.session.client.blocklist())
             except DaemonError:
                 blocked = set()
-            return invite, presence, blocked
+            try:
+                refused = self.app.session.client.refused()
+            except DaemonError:
+                refused = []
+            return invite, presence, blocked, refused
 
         def done(result):
-            invite, presence, blocked = result
+            invite, presence, blocked, refused = result
             self._cached_presence = presence
             self.invite_entry.set_text(invite)
             if blocked != getattr(self, "_blocked", set()):
                 self._blocked = blocked
                 self._render_buddy_rows(blocked)
+            contacts = {info.get("node") for info in self.app.session.contacts().values()}
+            cache = self.app.session.cache
+            shown = [n for n in refused
+                     if n and n not in contacts and not cache.is_muted(n)]
+            if shown != getattr(self, "_refused", None):
+                self._refused = shown
+                self._render_refused(shown)
             self.refresh_presence(presence)
 
         run_async(worker, on_done=done)
+
+    def _render_refused(self, nodes):
+        """Peers trying to reach us that we never added.
+
+        Admission is strict on purpose, so these handshakes are dropped - and until
+        the daemon reported the attempts, the only evidence of one was a line in a log
+        file nobody reads. Listing them turns a silent dead end into one click.
+        """
+        for child in self.refused_box.get_children():
+            self.refused_box.remove(child)
+        for node in nodes:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            label = Gtk.Label(label=f"{node[:16]}…")
+            label.set_xalign(0.0)
+            row.pack_start(label, True, True, 0)
+            allow = Gtk.Button(label="Allow")
+            allow.connect("clicked", self.on_allow_peer, node)
+            row.pack_start(allow, False, False, 0)
+            ignore = Gtk.Button(label="Ignore")
+            ignore.connect("clicked", self.on_ignore_peer, node)
+            row.pack_start(ignore, False, False, 0)
+            self.refused_box.add(row)
+        if nodes:
+            self.refused_frame.show_all()
+        else:
+            self.refused_frame.hide()
+
+    def on_allow_peer(self, btn, node):
+        """Admit them so they can connect and tell us who they are.
+
+        Deliberately not "add as buddy": a refusal carries a node key and nothing
+        else, so there is still no identity to seal messages to. The normal invite
+        flow completes once they can reach us.
+        """
+        def worker():
+            return self.app.session.client.approve(node)
+
+        def done(_r):
+            self.add_status.set_text(f"allowed {node[:8]}… to connect, waiting for their invite")
+            self._refused = []
+            self.refresh()
+
+        def fail(e):
+            self.add_status.set_text(f"allow failed: {e}")
+
+        run_async(worker, on_done=done, on_error=fail)
+
+    def on_ignore_peer(self, btn, node):
+        """Stop asking about this peer. A mute, not a block: we do not know who they
+        are, so the only honest record is that we would rather not be told again."""
+        self.app.session.cache.mute(node)
+        self._refused = []
+        self.add_status.set_text(f"ignored {node[:8]}…")
+        self._render_refused([])
+
 
     def refresh_presence(self, presence):
         contacts = self.app.session.contacts()

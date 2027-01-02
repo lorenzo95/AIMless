@@ -23,6 +23,8 @@ RESPONSE_MAP = {
     "setrelay": "relay",
     "sendfile": "queued",
     "watch": "watching",
+    "approve": "approved",
+
     "setstatus": "statusset",
     "pendingattachments": "pendingattachments",
     "fetchattachment": "fetchattachment",
@@ -343,6 +345,26 @@ class Client:
         not the same decision as erasing a conversation you actually had.
         """
         return self.daemon.request("remove", to=node_hex)
+
+
+    def approve(self, node_hex: str) -> dict:
+        """Let a peer dial us without storing an address or an identity for them.
+
+        A refused handshake tells us a node key and nothing else, so approving can
+        only open the tunnel: their invite or message then arrives and says who they
+        are. The daemon keeps block ahead of approval, so this can never undo a block.
+        """
+        return self.daemon.request("approve", to=node_hex)
+
+    def refused(self) -> list:
+        """Node keys the daemon turned away at the handshake, most recent first.
+
+        This is the only visible sign that one-sided pairing has failed. Without it a
+        peer who added us but was never added back simply vanishes: no message, no
+        prompt, no error, and the sender sits on "sending" forever.
+        """
+        st = self.daemon.request("status", timeout=5)
+        return [r.get("node") for r in (st.get("refused") or []) if r.get("node")]
 
 
     def blocklist(self) -> list:

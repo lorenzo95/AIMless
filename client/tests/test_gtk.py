@@ -838,6 +838,61 @@ def test_gui_block_keeps_the_message_history(gtk_app, monkeypatch):
     assert win.session.cache.is_muted(node), "block did not take effect locally"
 
 
+def test_gui_surfaces_peers_who_cannot_reach_us(gtk_app, monkeypatch):
+    """Strict admission is only safe if the app says who it turned away. Before this,
+    one-sided pairing produced no message, no prompt and no error: the sender sat on a
+    waiting label and the receiver saw nothing at all, because the request prompt was
+    downstream of the very handshake that had just been refused."""
+    app = gtk_app
+    win = app["win"]
+    stranger = "ab" * 32
+    monkeypatch.setattr(app["session"].client, "refused", lambda: [stranger])
+
+    win.contacts.refresh()
+    pump(2)
+
+    assert win.contacts._refused == [stranger], "the refused peer was not surfaced"
+    assert win.contacts.refused_box.get_children(), "no row was rendered for them"
+    assert win.contacts.refused_frame.get_visible(), "the section stayed hidden"
+
+
+def test_gui_allow_approves_without_inventing_a_buddy(gtk_app, monkeypatch):
+    """Allow opens the tunnel only. A refusal carries a node key and nothing else, so
+    there is no identity to seal messages to yet, and fabricating a buddy from it
+    would produce a contact that cannot receive anything."""
+    app = gtk_app
+    win = app["win"]
+    stranger = "cd" * 32
+    approved = []
+    monkeypatch.setattr(app["session"].client, "approve",
+                        lambda n: approved.append(n) or {"op": "approved"})
+
+    win.contacts.on_allow_peer(None, stranger)
+    pump(2)
+
+    assert approved == [stranger], "Allow never asked the daemon to approve the peer"
+    nodes = {i.get("node") for i in app["session"].contacts().values()}
+    assert stranger not in nodes, "approving created a buddy with no identity"
+
+
+def test_gui_ignore_stops_reporting_a_refused_peer(gtk_app, monkeypatch):
+    """Ignore must survive the next poll, not just hide the current row - otherwise
+    the same faceless key is re-offered every refresh."""
+    app = gtk_app
+    win = app["win"]
+    stranger = "ef" * 32
+    monkeypatch.setattr(app["session"].client, "refused", lambda: [stranger])
+
+    win.contacts.on_ignore_peer(None, stranger)
+    assert win.session.cache.is_muted(stranger), "Ignore did not record the choice"
+
+    win.contacts._refused = None
+    win.contacts.refresh()
+    pump(2)
+    assert stranger not in win.contacts._refused, "an ignored peer came straight back"
+
+
+
 
 
 def test_gui_accepted_room_message_redraws_open_conversation(gtk_app, monkeypatch):
@@ -3055,7 +3110,8 @@ def test_outgoing_text_delivery_tick(gtk_app):
     conv = "n1"
     win.session.store.add_sent(conv, {conv: 7}, 100, "hi")
     m._render_messages(conv, {"conv": conv})
-    assert any("sending" in lbl.get_text() for lbl in m._bubble_status.values())
+    assert any("waiting" in lbl.get_text() for lbl in m._bubble_status.values()),\
+        "unacked message does not read as waiting"
     m.note_acked(conv, 7)
     assert any("delivered" in lbl.get_text() for lbl in m._bubble_status.values())
 
