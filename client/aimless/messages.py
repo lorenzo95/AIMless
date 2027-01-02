@@ -16,7 +16,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gdk, GdkPixbuf, Gio, Pango
 
 from . import protocol, service
-from .store import ROOM_INVITED, ROOM_REFUSED
+from .store import ROOM_INVITED
+
 
 
 from .daemon import DaemonError
@@ -1480,13 +1481,6 @@ class MessagesView(Gtk.Box):
                     "seq": ev.get("seq", 0), "ts": opened["ts"], "text": opened["text"],
                 })
                 self.app.surface_pending_requests()
-            session.cache.add_recv(conv, node, ev.get("seq", 0), opened["ts"],
-                                   opened["text"])
-            return
-        if roster and state == ROOM_REFUSED:
-            # Already declined. The message is kept but never shown, never admitted
-            # and never re-asked: prompting on every message would turn a refusal
-            # into a modal loop the user cannot opt out of.
             session.cache.add_recv(conv, node, ev.get("seq", 0), opened["ts"],
                                    opened["text"])
             return

@@ -375,6 +375,26 @@ func (m *Mail) revokePeer(pub ed25519.PublicKey) (bool, error) {
 	return true, nil
 }
 
+// DropTunnel tears down a peer's live tunnel and touches nothing else: no contact is
+// dropped, no address is discarded, no approval is cleared, nothing is blocked, and the
+// admitted set is not republished. That is exactly what separates it from Forget, which
+// revokes the address and the admission along with the session.
+//
+// It is the right verb for a declined request. Saying no to a message in front of you
+// should stop that conversation now; it should not put the sender beyond reach, because
+// then a second thought - or the same person's genuine, consented invite - could never
+// reach us again without the user undoing something they never did. Block is the verb
+// that closes the door; this one only hangs up.
+//
+// The error result is for symmetry with Forget: no transport can fail here, and a peer
+// the daemon never heard of is not an error.
+func (m *Mail) DropTunnel(pub ed25519.PublicKey) error {
+	if n := m.nodeRef(); n != nil {
+		n.DropTunnel(pub)
+	}
+	return nil
+}
+
 type blockedFile struct {
 	Blocked []string `json:"blocked"`
 }

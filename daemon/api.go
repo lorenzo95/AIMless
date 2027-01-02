@@ -228,6 +228,8 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.handleForget(conn, req)
 	case "remove":
 		s.handleRemove(conn, req)
+	case "droptunnel":
+		s.handleDropTunnel(conn, req)
 	case "setpeers":
 		s.handleSetPeers(conn, req)
 	case "setrelay":
@@ -579,6 +581,27 @@ func (s *APIServer) handleRemove(conn *apiConn, req apiMessage) {
 		return
 	}
 	s.replyReq(conn, req, apiMessage{Op: "removed", To: req.To})
+}
+
+// handleDropTunnel is the decline that revokes nothing: the peer's live session is torn
+// down, while their admission and dial address stay, so their next message reconnects,
+// arrives, and asks the user again. Only block and forget decide who may connect, and
+// neither of them is what "not right now" means. Validation is forget's, unchanged.
+func (s *APIServer) handleDropTunnel(conn *apiConn, req apiMessage) {
+	keyBytes, err := hex.DecodeString(req.To)
+	if err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "bad key hex: " + err.Error()})
+		return
+	}
+	if len(keyBytes) != ed25519.PublicKeySize {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: fmt.Sprintf("key must be %d hex chars", 2*ed25519.PublicKeySize)})
+		return
+	}
+	if err := s.mail.DropTunnel(ed25519.PublicKey(keyBytes)); err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "drop tunnel failed: " + err.Error()})
+		return
+	}
+	s.replyReq(conn, req, apiMessage{Op: "dropped", To: req.To})
 }
 
 func (s *APIServer) reply(conn *apiConn, msg apiMessage) {

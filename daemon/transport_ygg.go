@@ -58,6 +58,11 @@ func (y *YggNode) RefusedPeers() []refusedPeer { return nil }
 // no admission to withdraw, so the contacts removal in Mail is the whole revoke.
 func (y *YggNode) ForgetPeer(id PeerID) {}
 
+// DropTunnel is a no-op for Yggdrasil: the mesh routes by node key and holds no
+// per-peer session we could tear down, so a decline on this transport is a
+// mail-layer decision only - exactly as blocking already is, for the same reason.
+func (y *YggNode) DropTunnel(id PeerID) {}
+
 // PeerPaths is not meaningful for Yggdrasil: there is no relay-vs-direct notion
 // per peer, the mesh routes by node key. nil keeps "paths" out of the status
 // reply, so clients can read its absence as "this transport does not tell".

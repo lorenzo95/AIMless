@@ -1764,3 +1764,189 @@ func TestTailcatRefusedPeersAgeOutAndAreCapped(t *testing.T) {
 		t.Fatal("pruning refusals threw away every entry, including the newest")
 	}
 }
+
+// --- dropping a tunnel: the decline that revokes nothing ---
+
+// TestTailcatDropTunnelKeepsAdmission is the point of the third verb. A declined request
+// has to stop the conversation in front of the user without putting the sender beyond
+// reach: if the decline also withdrew admission (or the dial address), the peer's next
+// message would die at the handshake and the user would never be asked again - which is
+// block, a decision they did not make.
+func TestTailcatDropTunnelKeepsAdmission(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("before")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, delivered, "before", 20*time.Second)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("no live tunnel before the drop, so the drop would prove nothing")
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("the buddy was not admitted before the drop")
+	}
+
+	if err := mailA.DropTunnel(nodeB.Pub()); err != nil {
+		t.Fatalf("DropTunnel: %v", err)
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("drop tunnel left the live session up")
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("drop tunnel revoked the peer's admission, which is block's job")
+	}
+	if nodeA.addrFor(bHex) == "" {
+		t.Fatal("drop tunnel discarded the dial address, so we could never dial them again")
+	}
+	if mailA.IsBlocked(nodeB.Pub()) {
+		t.Fatal("drop tunnel added the peer to the block list")
+	}
+
+	// The whole point: the next message still arrives, over a tunnel that had to be
+	// built again. A decline that silenced the peer for good would fail here.
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("after")); err != nil {
+		t.Fatalf("SendMsg after the drop: %v", err)
+	}
+	tcWaitPayload(t, delivered, "after", 30*time.Second)
+}
+
+// TestTailcatDropTunnelIsNotForget separates the two revocations on the only question that
+// matters to the peer: whether their next handshake gets through. The session dropped here is
+// one the peer dialled, so it is their inbound tunnel we tear down - the case a
+// DisconnectClient-less implementation would leave running.
+func TestTailcatDropTunnelIsNotForget(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	// B dials us, so the tunnel under test is an inbound one on our side.
+	aDelivered := make(chan []byte, 8)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { aDelivered <- p })
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("knock")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "knock", 20*time.Second)
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("no inbound tunnel before the drop, so the drop would prove nothing")
+	}
+
+	if err := mailA.DropTunnel(nodeB.Pub()); err != nil {
+		t.Fatalf("DropTunnel: %v", err)
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("drop tunnel left the inbound session up")
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("drop tunnel revoked admission, which is block's job")
+	}
+	if tcRefusedHas(nodeA, bHex) {
+		t.Fatal("drop tunnel left the peer listed as refused at the handshake")
+	}
+	// The roster and the address are untouched: dropping a tunnel is not a contacts edit.
+	cf, err := mailA.loadContactsFile()
+	if err != nil {
+		t.Fatalf("loadContactsFile: %v", err)
+	}
+	inRoster := false
+	for _, c := range cf.Contacts {
+		if c == bHex {
+			inRoster = true
+		}
+	}
+	if !inRoster {
+		t.Fatal("drop tunnel removed the peer from the contacts roster")
+	}
+	if cf.Addrs[bHex] == "" {
+		t.Fatal("drop tunnel discarded the persisted dial address")
+	}
+
+	// Still admitted, so dialling again works and the message lands. This is the
+	// behaviour a decline depends on: the peer can knock a second time.
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("again")); err != nil {
+		t.Fatalf("SendMsg after the drop: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "again", 30*time.Second)
+
+	// Forget is the other verb, and the contrast has to be visible on the wire: the same
+	// peer, dialling the same way, is now refused before any packet reaches us.
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("forget left the peer admitted")
+	}
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("locked out")); err != nil {
+		t.Logf("B's send returned an error, which is also an answer: %v", err)
+	}
+	tcWaitRefused(t, nodeA, bHex, 20*time.Second)
+	select {
+	case p := <-aDelivered:
+		t.Fatalf("a forgotten peer delivered %q", p)
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestTailcatDropTunnelUnknownPeerIsHarmless pins the guard on the primitive. A decline can
+// arrive for a peer the daemon has never met, and reaching for a session that does not exist
+// must not panic (the transport may not even have a server), must not invent per-peer state
+// for it, and must not disturb the tunnel of a buddy it was never aimed at.
+func TestTailcatDropTunnelUnknownPeerIsHarmless(t *testing.T) {
+	// The nil-server case first: an unguarded DisconnectClient panics on this receiver.
+	bare := tcWatchNode()
+	var raw [32]byte
+	binary.BigEndian.PutUint64(raw[24:], 0xdeadbeefcafe0001)
+	strangerHex := hex.EncodeToString(raw[:])
+	bare.DropTunnel(PeerID(raw[:]))
+	if left := tcPeerMapsLeft(bare, strangerHex); len(left) != 0 {
+		t.Fatalf("dropping an unknown peer created state in %v", left)
+	}
+
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	tcBuddy(t, nodeA, mailA, nodeB, mailB)
+
+	delivered := make(chan []byte, 8)
+	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("steady")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, delivered, "steady", 20*time.Second)
+	bHex := hex.EncodeToString(nodeB.Pub())
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("no live tunnel before the harmless drop")
+	}
+
+	if err := mailA.DropTunnel(PeerID(raw[:])); err != nil {
+		t.Fatalf("DropTunnel for an unknown peer: %v", err)
+	}
+	if left := tcPeerMapsLeft(nodeA, strangerHex); len(left) != 0 {
+		t.Fatalf("dropping an unknown peer left %v behind", left)
+	}
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("dropping an unknown peer tore down a buddy's tunnel")
+	}
+	// And the next message to the untouched buddy still arrives.
+	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("still here")); err != nil {
+		t.Fatalf("SendMsg after the harmless drop: %v", err)
+	}
+	tcWaitPayload(t, delivered, "still here", 30*time.Second)
+}

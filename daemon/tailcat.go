@@ -662,6 +662,51 @@ func (t *TailcatNode) ForgetPeer(id PeerID) {
 	t.logger.Printf("tailcat: forgot %s - address, admission, session and path state dropped", shortHex(peerHex))
 }
 
+// DropTunnel tears a peer's live session down and changes nothing else: the dial
+// address, the admitted set and the path readings all stay exactly as they were.
+// That is what a declined contact request needs. The peer stays able to dial us, so
+// their next message establishes a fresh tunnel, arrives, and asks the user again;
+// and we keep their address, so we can still reach them in the meantime. Withdrawing
+// admission is block, which answers a different question - and a peer refused at the
+// handshake never reaches the prompt at all, so a decline that revoked admission
+// would be indistinguishable from a ban.
+//
+// This is an eviction, not a forgetting. Like evictConn it deliberately keeps the
+// path reading, because the relationship that reading describes survives the dropped
+// session; contrast ForgetPeer, where there is no relationship left to describe.
+//
+// The lock order is SetAdmittedPeers' and ForgetPeer's: the state is read under mu,
+// which is then released, and only after that do DisconnectClient and the close run -
+// DisconnectClient takes a tailcat lock, and closing a conn wakes readLoop, which
+// returns through evictConn and wants mu.
+//
+// A peer we never heard of is a no-op: there is no admitted key to disconnect, no conn
+// and no client to close, and no log line claiming a tunnel that was never there. The
+// same early return covers a transport with no server at all, where DisconnectClient
+// would panic on the nil receiver.
+func (t *TailcatNode) DropTunnel(id PeerID) {
+	peerHex := hex.EncodeToString(id)
+	t.mu.Lock()
+	np, wasAdmitted := t.admitted[peerHex]
+	conn := t.conns[peerHex]
+	client := t.clients[peerHex]
+	t.mu.Unlock()
+	if !wasAdmitted && conn == nil && client == nil {
+		return // unknown peer: no session to drop, and nothing honest to log
+	}
+	dropped := conn != nil || client != nil
+	if wasAdmitted && t.server != nil {
+		// Outside the lock, exactly as in SetAdmittedPeers and ForgetPeer.
+		if t.server.DisconnectClient(np) {
+			dropped = true
+		}
+	}
+	t.evictConn(peerHex, conn)
+	if dropped {
+		t.logger.Printf("tailcat: dropped the tunnel to %s - admission and address kept", shortHex(peerHex))
+	}
+}
+
 func (t *TailcatNode) addrFor(peerHex string) string {
 	t.mu.Lock()
 	addr := t.addrs[peerHex]

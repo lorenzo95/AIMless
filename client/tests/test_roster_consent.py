@@ -15,8 +15,9 @@ import os
 
 from aimless import protocol
 from aimless.service import Sync, can_admit_roster
-from aimless.store import (ROOM_INVITED, ROOM_JOINED, ROOM_JOINED_BUDDIES,
-                           ROOM_REFUSED, Store)
+from aimless.store import ROOM_INVITED, ROOM_JOINED, ROOM_JOINED_BUDDIES, Store
+
+
 
 ME = "aa" * 32
 BOB = "bb" * 32
@@ -104,20 +105,23 @@ def test_buddies_only_join_admits_nobody_new(tmp_path):
         "buddies-only admitted the roster, which is what the option rules out")
 
 
-def test_refused_room_is_never_listed_or_admitted(tmp_path):
+def test_a_declined_room_stays_invited_so_it_can_ask_again(tmp_path):
+    """Declining is per message: there is no sticky refused state. A room the user
+    turned down stays invited, keeps admitting nobody, stays off the list, and asks
+    again when the next message arrives. An earlier version marked it refused, which
+    was a block wearing a different name - permanent, and visible nowhere to undo."""
     members = _roster()
     conv = _conv(members)
     client = FakeClient()
     store = _store(tmp_path)
-    store.ensure_room(conv, {m["node"]: m for m in members})
-    store.set_room_state(conv, ROOM_REFUSED)
 
-    Sync(client, store)._route(CAROL, 3, _invite_message(members))
+    for seq in (3, 4):
+        Sync(client, store)._route(CAROL, seq, _invite_message(members))
+        assert client.admitted == [], "an unanswered room admitted its roster"
+        assert conv not in store.rooms(), "an unanswered room was listed"
+        assert store.room_state(conv) == ROOM_INVITED, (
+            "the room left the invited state without the user joining it")
 
-    assert client.admitted == []
-    assert conv not in store.rooms()
-    assert store.room_state(conv) == ROOM_REFUSED, (
-        "a further message must not resurrect a refused room as invited")
 
 
 def test_answering_does_not_downgrade_a_joined_room(tmp_path):

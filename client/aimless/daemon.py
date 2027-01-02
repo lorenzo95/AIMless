@@ -16,6 +16,8 @@ RESPONSE_MAP = {
     "block": "blocked",
     "unblock": "unblocked",
     "forget": "forgotten",
+    "droptunnel": "dropped",
+
     "remove": "removed",
 
 
@@ -325,15 +327,31 @@ class Client:
 
 
     def forget(self, node_hex: str) -> dict:
-        """Withdraw a peer's dial address and admission outright, without adding it
-        to the block list. This is what a declined request is meant to mean: the
-        peer stops being able to reach us at all, and a later invite the user
-        genuinely accepts lets them back in with no unblocking step.
+        """Withdraw a peer's dial address and admission outright, without adding it to
+        the block list. A later invite the user genuinely accepts lets them back in with
+        no unblocking step.
 
-        Older daemons do not know the op; callers must treat that as a no-op, since
-        the client-side decline still stands on its own.
+        Nothing in the GUI calls this. Declining a request drops the tunnel instead (see
+        `drop_tunnel`), because revoking admission leaves a peer who can never prompt
+        again and who appears in no list - neither buddy nor blocked. It stays as the
+        daemon's revoke-without-erasing primitive, distinct from `remove_peer`.
         """
         return self.daemon.request("forget", to=node_hex)
+
+    def drop_tunnel(self, node_hex: str) -> dict:
+        """Tear down the live session with a peer, leaving admission and their dial
+        address untouched.
+
+        This is what declining a request does: the session we were holding with someone
+        we just said no to goes away, but they can dial again, so their next message
+        arrives and asks again. Block is the verb that revokes admission and makes a new
+        tunnel impossible.
+
+        Older daemons do not know the op; callers treat that as a no-op, since the
+        client-side decline stands on its own.
+        """
+        return self.daemon.request("droptunnel", to=node_hex)
+
 
     def remove_peer(self, node_hex: str) -> dict:
         """Delete everything the daemon holds about a peer: its dial address and

@@ -129,6 +129,22 @@ type Transport interface {
 	// user said no to. Yggdrasil has no addresses to forget and ignores it.
 	ForgetPeer(id PeerID)
 
+	// DropTunnel tears down a peer's live session and changes nothing about who may
+	// connect. The three revocation verbs differ exactly here, and the difference is
+	// the whole point of having three of them:
+	//   - DropTunnel: session only. Admission and the dial address are kept, so the
+	//     peer can reconnect immediately and their next message arrives, on a new
+	//     tunnel. This is what declining a contact request does - it stops the
+	//     conversation in flight without deciding the peer is unwanted.
+	//   - SetAdmittedPeers (and so block): admission withdrawn. The live tunnel goes
+	//     too, but the address is kept, and their next handshake is refused until the
+	//     policy changes. They cannot reconnect on their own.
+	//   - ForgetPeer: both gone. Neither side can reach the other again without a
+	//     fresh invite exchange.
+	// A transport that holds no per-peer session ignores it, which is why declining on
+	// Yggdrasil stays a mail-layer decision.
+	DropTunnel(id PeerID)
+
 	// SetRelay persists a new DERP relay configuration (tailcat) and returns
 	// the current address. The new relay applies on the next daemon restart —
 	// changing the relay changes the address, so invites go stale. Yggdrasil

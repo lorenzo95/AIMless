@@ -750,37 +750,64 @@ def test_gui_denying_an_invitation_admits_nobody(gtk_app, monkeypatch):
     pump(1)
     assert admitted == [], "a denied invitation still admitted the room"
 
-def test_gui_denying_withdraws_admission(gtk_app, monkeypatch):
-    """Deny has to revoke reachability, not merely discard the message. The peer
-    was admitted before the dialog ever appeared, so a decline that only logged
-    left them able to dial us forever."""
+def test_gui_denying_drops_the_tunnel_but_lets_them_return(gtk_app, monkeypatch):
+    """Deny is "not now", not "never". The session we were holding goes away, but
+    admission and the peer's address must survive, so their next message dials afresh,
+    arrives and asks again. An earlier version revoked admission here instead, which
+    left a peer who could never prompt again and who appeared in no list at all - a
+    block with no way to undo it."""
     win = gtk_app["win"]
-    called = []
-    monkeypatch.setattr(win.session.client, "forget", lambda node: called.append(node))
+    dropped, forgotten, blocked = [], [], []
+    monkeypatch.setattr(win.session.client, "drop_tunnel", lambda n: dropped.append(n))
+    monkeypatch.setattr(win.session.client, "forget", lambda n: forgotten.append(n))
+    monkeypatch.setattr(win.session.client, "block", lambda n: blocked.append(n))
     stranger = "ef" * 32
     win.session.cache.add_pending({"node": stranger, "pubkey": "ff" * 32, "screen": "Mallory",
                                    "conv": None, "members": [], "seq": 1, "ts": 1000,
                                    "text": "hi there"})
     monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.REJECT)
+
     win.surface_pending_requests()
     pump(1)
-    assert called == [stranger], "deny left the peer admitted to the daemon"
-    # A decline is still not a block: the deny list must stay untouched, so a real
-    # invite later can restore them without an unblocking step.
+
+    assert dropped == [stranger], "deny left the session it was holding open"
+    assert forgotten == [], "deny revoked admission, so they can never ask again"
+    assert blocked == [], "deny is not a block"
     assert not win.session.cache.is_muted(stranger), "Deny is a decline, not a mute"
+    assert stranger not in set(win.session.client.blocklist()), (
+        "deny put them on the block list, which is the one thing it must not do")
 
 
-def test_gui_denying_survives_a_daemon_without_forget(gtk_app, monkeypatch):
-    """Older daemons reject the op. The decline must still be recorded and must not
-    raise on the UI thread - the client-side behaviour is the fallback."""
+def test_gui_denying_asks_again_on_the_next_message(gtk_app, monkeypatch):
+    """A decline is per message and nothing about it is sticky, so the same sender
+    prompts again. If you do not want to be asked, that is what Block is for."""
+    win = gtk_app["win"]
+    asked = []
+    monkeypatch.setattr(win, "_ask_request",
+                        lambda r: asked.append(r["seq"]) or Gtk.ResponseType.REJECT)
+    stranger = "fc" * 32
+    for seq in (1, 2):
+        win.session.cache.add_pending({"node": stranger, "pubkey": "ee" * 32, "screen": "Spam",
+                                       "conv": None, "members": [], "seq": seq,
+                                       "ts": 1000 + seq, "text": f"message {seq}"})
+        win.surface_pending_requests()
+        pump(1)
+
+    assert asked == [1, 2], "a declined sender was never asked about again"
+    assert not win.session.cache.is_muted(stranger), "a decline must not mute"
+
+
+def test_gui_denying_survives_a_daemon_without_the_op(gtk_app, monkeypatch):
+    """Older daemons reject it. The decline must still be recorded and must not raise
+    on the UI thread - the client-side behaviour is the fallback."""
     from aimless.daemon import DaemonError
 
     win = gtk_app["win"]
 
-    def no_forget(node):
-        raise DaemonError("unknown op: forget")
+    def no_drop(node):
+        raise DaemonError("unknown op: droptunnel")
 
-    monkeypatch.setattr(win.session.client, "forget", no_forget)
+    monkeypatch.setattr(win.session.client, "drop_tunnel", no_drop)
     stranger = "fe" * 32
     win.session.cache.add_pending({"node": stranger, "pubkey": "ee" * 32, "screen": "Spam",
                                    "conv": None, "members": [], "seq": 1, "ts": 1000,
@@ -789,6 +816,7 @@ def test_gui_denying_survives_a_daemon_without_forget(gtk_app, monkeypatch):
     win.surface_pending_requests()
     pump(1)
     assert not win.session.cache.pending(), "the decline was not recorded"
+
 
 def test_gui_remove_buddy_wipes_local_history_and_cuts_them_off(gtk_app, monkeypatch):
     """Remove is the erasing verb. Before this it was three lines that edited

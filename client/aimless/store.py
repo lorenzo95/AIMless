@@ -94,7 +94,11 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_msg ON deliveries(msg_id);
 # says yes. That makes joining, not receiving, the moment consent matters.
 ROOM_INVITED = 0          # we have seen the roster; the user has not answered
 ROOM_JOINED = 1           # joined: the roster may be admitted
-ROOM_REFUSED = 2          # declined: never listed, never admitted, never re-asked
+# Value 2 was a sticky "refused" state, and is deliberately unused now: a decline that
+# is remembered forever is a block wearing a different name, and unlike a block it
+# appeared in no list you could undo it from. Declining leaves the room invited, so the
+# next message asks again - which is what "not now" means.
+
 ROOM_JOINED_BUDDIES = 3   # joined, but only existing buddies can reach us
 
 

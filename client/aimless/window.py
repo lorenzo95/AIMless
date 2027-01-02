@@ -28,7 +28,8 @@ from .prefs import load_prefs, pref, save_prefs
 from .relay import is_tailcat, net_label, paths_of, relay_tooltip, short_address
 from . import update as updatemod
 from .relayctl import restart_daemon
-from .store import ROOM_JOINED, ROOM_JOINED_BUDDIES, ROOM_REFUSED, Store
+from .store import ROOM_JOINED, ROOM_JOINED_BUDDIES, Store
+
 
 from .theme import THEMES, THEME_ENTRIES
 from .uibase import (APP_NAME, C, STATUS_REASSERT_SECONDS, _add_contact_from_roster,
@@ -294,17 +295,21 @@ class AimlessWindow(Gtk.Window):
 
         run_async(worker, on_done=done, on_error=fail)
 
-    def daemon_forget(self, node):
-        """Best-effort revoke of a peer's admission after a decline. Fire-and-forget:
-        a daemon without the op still leaves the client-side decline standing, so a
-        failure is worth mentioning and nothing more."""
+    def daemon_drop_tunnel(self, node):
+        """Best-effort teardown of a declined peer's session, leaving admission and
+        their dial address alone so they can connect again and be asked again.
+
+        Fire-and-forget: a daemon without the op still leaves the client-side decline
+        standing, so a failure is worth mentioning and nothing more.
+        """
         def worker():
-            return self.session.client.forget(node)
+            return self.session.client.drop_tunnel(node)
 
         def fail(e):
-            self.activity.log(f"daemon forget failed: {e} - client-side only")
+            self.activity.log(f"daemon drop tunnel failed: {e} - client-side only")
 
         run_async(worker, on_error=fail)
+
 
     def daemon_remove(self, node, on_done=None):
         """Best-effort full delete of a peer on the daemon: address, admission,
@@ -388,28 +393,22 @@ class AimlessWindow(Gtk.Window):
             self.daemon_block_set(req["node"], blocked=True, on_done=self.contacts.refresh)
             self.activity.log(f"blocked {req.get('screen') or req['node'][:8]}")
         else:
-            # Deny used to be a line in the activity log. The peer stayed able to
-            # reach us, because reachability had been granted when the roster arrived
-            # and nothing here took it back, so "stays a stranger" was not true.
-            # Withdrawing admission is what makes it true - and deliberately not a
-            # block, so a genuine later invite restores them with no unblocking step.
-            buddies = {info.get("node") for info in self.session.contacts().values()}
-            if roster:
-                # Refusing the room is not refusing someone who is already a buddy, so
-                # only the peers this roster would newly introduce are revoked -
-                # forgetting a buddy would delete their dial address over a room the
-                # user merely declined. The room is marked refused rather than left
-                # invited, because prompting on every further message would turn a
-                # refusal into a modal loop.
-                self.session.cache.set_room_state(conv, ROOM_REFUSED)
-                for m in roster + [{"node": req["node"]}]:
-                    if m["node"] and m["node"] not in buddies:
-                        self.daemon_forget(m["node"])
-                self.activity.log(f"declined {req.get('screen') or req['node'][:8]}'s room")
-            else:
-                if req["node"] not in buddies:
-                    self.daemon_forget(req["node"])
-                self.activity.log(f"denied {req.get('screen') or req['node'][:8]}")
+            # Deny means "not now": this message is discarded, nothing is added, and
+            # nothing about the peer changes. Their next message prompts again, which
+            # is the point - the dialog asks whether to add a buddy, not whether to
+            # permit traffic. Block is the verb for "stop asking me", and it is the one
+            # that shows up somewhere you can undo it from.
+            #
+            # The tunnel is still dropped, because leaving a live session open with
+            # someone you just declined is untidy and costs nothing to undo: admission
+            # and their address are kept, so their next message dials afresh, arrives,
+            # and asks again. Revoking admission here instead - which an earlier
+            # version did - left them unable to ever prompt again, and listed nowhere:
+            # neither buddy nor blocked. A decline with no way back is worse than one
+            # that asks again.
+            self.daemon_drop_tunnel(req["node"])
+            self.activity.log(f"denied {req.get('screen') or req['node'][:8]}")
+
 
 
         GLib.idle_add(self.surface_pending_requests)

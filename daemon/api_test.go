@@ -771,3 +771,90 @@ func TestAPIStatusListsUnaddedPeersAsStreams(t *testing.T) {
 		t.Fatalf("status omitted a peer whose journal we hold: %v", resp.Streams)
 	}
 }
+
+// apiContacts reads back the contacts policy persisted by the fixture's Mail. The file is
+// read rather than an accessor on purpose: a decline that rewrote the roster would still leave
+// the running daemon looking correct while the damage appeared on the next restart.
+func apiContacts(t *testing.T, path string) contactsFile {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read contacts file: %v", err)
+	}
+	var cf contactsFile
+	if err := json.Unmarshal(data, &cf); err != nil {
+		t.Fatalf("parse contacts file %s: %v", data, err)
+	}
+	return cf
+}
+
+// TestAPIDropTunnelOp pins the dispatch and validation of the new op: "droptunnel" must reach
+// Mail.DropTunnel and answer "dropped" rather than fall through to forget or block, must be
+// idempotent and harmless for a peer we never met, must reject a malformed key exactly as
+// forget does, and must leave the peer in the contacts roster and off the block list. What
+// dropping a live tunnel does on the wire is the tailcat transport's own test; this transport
+// has no per-peer session, which is the honest no-op the interface documents.
+func TestAPIDropTunnelOp(t *testing.T) {
+	_, api, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	pub := randomPub(t)
+	pubHex := hex.EncodeToString(pub)
+
+	client.send(t, apiMessage{Op: "watch", To: pubHex, Addr: "tcFAKE"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "watching" {
+		t.Fatalf("op = %s, want watching", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "droptunnel", To: pubHex, Id: "dt1"})
+	resp := client.read(t, 5*time.Second)
+	if resp.Op != "dropped" {
+		t.Fatalf("op = %s, want dropped (routed elsewhere?): %+v", resp.Op, resp)
+	}
+	if resp.To != pubHex {
+		t.Fatalf("dropped to = %s, want %s", resp.To, pubHex)
+	}
+	if resp.Id != "dt1" {
+		t.Fatalf("id = %s, want the request id echoed back", resp.Id)
+	}
+	// Idempotent: a repeat decline answers rather than erroring.
+	client.send(t, apiMessage{Op: "droptunnel", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "dropped" {
+		t.Fatalf("second droptunnel op = %s, want dropped", resp.Op)
+	}
+	// A decline can arrive for a peer the daemon never admitted; that is not an error.
+	client.send(t, apiMessage{Op: "droptunnel", To: hex.EncodeToString(randomPub(t))})
+	if resp := client.read(t, 5*time.Second); resp.Op != "dropped" {
+		t.Fatalf("droptunnel for an unknown peer op = %s, want dropped", resp.Op)
+	}
+	// Declining is not blocking: the deny list must stay untouched, or saying no to one
+	// message would need an unblock the user never asked for.
+	client.send(t, apiMessage{Op: "blocklist"})
+	for _, b := range client.read(t, 5*time.Second).Blocked {
+		if b == pubHex {
+			t.Fatal("droptunnel put the peer on the block list")
+		}
+	}
+	// And it is not forgetting: the roster entry and the dial address survive, so the
+	// peer's next message can still reach us and ask again.
+	cf := apiContacts(t, api.mail.contactsPath())
+	inRoster := false
+	for _, c := range cf.Contacts {
+		if c == pubHex {
+			inRoster = true
+		}
+	}
+	if !inRoster {
+		t.Fatalf("droptunnel removed the peer from contacts: %v", cf.Contacts)
+	}
+	if cf.Addrs[pubHex] == "" {
+		t.Fatalf("droptunnel discarded the dial address: %v", cf.Addrs)
+	}
+	// Validation is forget's and remove's, unchanged.
+	client.send(t, apiMessage{Op: "droptunnel", To: "not-hex"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "bad key hex") {
+		t.Fatalf("bad hex droptunnel = %+v, want a bad key hex error", resp)
+	}
+	client.send(t, apiMessage{Op: "droptunnel", To: strings.Repeat("ab", 10)})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "key must be 64 hex chars") {
+		t.Fatalf("short key droptunnel = %+v, want a key length error", resp)
+	}
+}
