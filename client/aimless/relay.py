@@ -29,14 +29,20 @@ def is_tailcat(st):
     return bool(st) and st.get("transport") == "tailcat"
 
 
-def net_label(st):
+def net_label(st, known=None):
     """Short network label for the status/route bars. Yggdrasil counts peers;
     tailcat has no peer count, so it summarises how the buddy connections are
-    actually travelling (direct vs relayed)."""
+    actually travelling (direct vs relayed).
+
+    ``known`` limits the tailcat count to peers we have a relationship with: the
+    daemon reports a path for anyone who completed a handshake, which under the open
+    admission policy includes strangers holding our address.
+    """
     if not st:
         return "peers 0/0"
     if is_tailcat(st):
-        return path_summary(st)
+        return path_summary(st, known)
+
     return f"peers {st.get('peers_up', 0)}/{st.get('peers_total', 0)}"
 
 
@@ -83,14 +89,23 @@ def path_text(path, now=None):
     return text
 
 
-def path_summary(st):
-    """`direct 2 · relayed 1` for the route bar; '' while nothing is confirmed."""
+def path_summary(st, known=None):
+    """`direct 2 · relayed 1` for the route bar; '' while nothing is confirmed.
+
+    ``known`` restricts the count to peers we actually have a relationship with. The
+    daemon reports a path for anyone who has completed a handshake, which under the
+    open admission policy includes any stranger holding our address - so without this
+    the bar disagrees with the buddy list sitting next to it.
+    """
     entries = list(paths_of(st).values())
+    if known is not None:
+        entries = [p for p in entries if p.get("node") in known]
     direct = sum(1 for p in entries if p.get("kind") == "direct")
     relayed = sum(1 for p in entries if p.get("kind") == "relay")
     if not direct and not relayed:
         return ""
     return f"direct {direct} · relayed {relayed}"
+
 
 
 def short_address(addr, n=28):

@@ -348,7 +348,8 @@ class ActivityView(Gtk.Box):
                              f"- update aimlessd-linux-amd64, then `aimless stop` and reopen")
         colour, text = _self_state(st)
         state = f"<span foreground='{colour}'>●  {text}</span>"
-        nl = net_label(st)
+        nl = net_label(st, self.app.session.known_nodes())
+
         net_part = f"  ·  {nl}" if nl else ""
         self.info_label.set_markup(
             f"{state}  -  address <b>{short_address(st['address'])}</b>{net_part}\n"

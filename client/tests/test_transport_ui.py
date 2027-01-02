@@ -334,6 +334,44 @@ def test_net_label_reports_paths_on_tailcat():
     assert gtkui.net_label(st) == "direct 1 · relayed 1"
 
 
+
+def test_net_label_counts_only_peers_we_know():
+    """The bar describes our connections, but the daemon reports a path for anyone who
+    completed a handshake - which under the open admission policy includes a stranger
+    holding our address. Counting those makes the bar disagree with the buddy list
+    beside it, which is the "direct 2 with one buddy" report."""
+    st = {"transport": "tailcat", "paths": [
+        {"node": "a" * 64, "kind": "direct"},
+        {"node": "b" * 64, "kind": "relay"},
+    ]}
+    assert gtkui.net_label(st) == "direct 1 · relayed 1", "unfiltered behaviour changed"
+    assert gtkui.net_label(st, {"a" * 64}) == "direct 1 · relayed 0"
+    assert gtkui.net_label(st, set()) == "", "strangers alone must not fill the bar"
+    assert gtkui.net_label(st, {"a" * 64, "b" * 64}) == "direct 1 · relayed 1"
+
+
+def test_known_nodes_covers_buddies_and_joined_rooms_only(tmp_path, monkeypatch):
+    """A member of a room we joined is a relationship, so their path belongs in the
+    count. A member of a room we were merely invited to is not - we have not agreed to
+    anything yet."""
+    from aimless.session import Session
+    from aimless.store import ROOM_INVITED, Store
+
+    store = Store(str(tmp_path / "s.db"), "pw")
+    buddy, roommate, stranger = "aa" * 32, "bb" * 32, "cc" * 32
+    store.ensure_room("joined", {buddy: {"node": buddy}, roommate: {"node": roommate}})
+    store.ensure_room("invited", {stranger: {"node": stranger}}, state=ROOM_INVITED)
+
+    sess = Session.__new__(Session)  # no __init__: only known_nodes is exercised
+    sess.store = store
+    monkeypatch.setattr(sess, "contacts", lambda: {"Bob": {"node": buddy}})
+
+    known = sess.known_nodes()
+    assert buddy in known, "a buddy must count"
+    assert roommate in known, "a non-buddy member of a joined room must count"
+    assert stranger not in known, "an unanswered invitation is not a relationship"
+
+
 def test_net_label_stays_quiet_until_a_path_is_confirmed():
     assert gtkui.net_label({"transport": "tailcat"}) == ""
     assert gtkui.net_label(

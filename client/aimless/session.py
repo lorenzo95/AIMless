@@ -289,6 +289,21 @@ class Session:
         allc = protocol.load_contacts(contacts_path())
         return {k: v for k, v in allc.items() if k != "_self"}
 
+    def known_nodes(self):
+        """Node keys we have a relationship with: buddies, plus members of rooms we
+        have joined.
+
+        The route bar and anything else that counts "our" connections needs this,
+        because the daemon reports a path for every peer that has completed a
+        handshake - which under the open admission policy includes strangers holding
+        our address, and a removed buddy who has not been told to stop knocking.
+        """
+        nodes = {info.get("node") for info in self.contacts().values()}
+        for conv in self.store.rooms():
+            nodes.update(self.store.members(conv))
+        return {n for n in nodes if n}
+
+
     def save_contacts(self, contacts, self_info):
         contacts["_self"] = self_info
         protocol.save_contacts(contacts_path(), contacts)

@@ -941,7 +941,8 @@ class AimlessWindow(Gtk.Window):
             else:
                 self.route_label.set_tooltip_text(relay_tooltip(st) if is_tailcat(st) else (st.get("address") or None))
             colour, text = _self_state(st)
-            nl = net_label(st)
+            nl = net_label(st, self.session.known_nodes())
+
             net_part = f"  ·  {nl}" if nl else ""
             self.route_label.set_markup(
                 f"<span foreground='{colour}'>●  {text}</span>  -  {short_address(st['address'])}{net_part}{tail}")
