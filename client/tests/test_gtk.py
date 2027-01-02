@@ -4133,3 +4133,109 @@ def test_preferences_admission_switch_survives_an_old_daemon(gtk_app, monkeypatc
         assert "Unavailable" in win._admission_note.get_text()
     finally:
         dlg.destroy()
+
+
+def test_explicit_update_check_offers_the_update(gtk_app, monkeypatch):
+    """Clicking "Check for updates" is the user asking to update, not asking to be told
+    one exists. Offering it in the same gesture is the difference between one click and
+    three: reopen the menu, read the new label, click again."""
+    from aimless import update as updatemod
+
+    win = gtk_app["win"]
+    offered = []
+    monkeypatch.setattr(win, "_confirm_update", lambda: offered.append(1))
+    monkeypatch.setattr(updatemod, "latest_version", lambda timeout=None: "99.0.0")
+    monkeypatch.setattr(updatemod, "is_newer", lambda v, cur=None: True)
+
+    win.check_updates()
+    pump(1)
+
+    assert offered == [1], "an explicit check found an update and said nothing"
+
+
+def test_scheduled_update_check_stays_quiet(gtk_app, monkeypatch):
+    """The timed check must not change: it colours the menu dot and leaves the decision
+    to the user. A dialog on a timer is the one thing this must never become."""
+    from aimless import update as updatemod
+
+    win = gtk_app["win"]
+    offered = []
+    monkeypatch.setattr(win, "_confirm_update", lambda: offered.append(1))
+    monkeypatch.setattr(updatemod, "latest_version", lambda timeout=None: "99.0.0")
+    monkeypatch.setattr(updatemod, "is_newer", lambda v, cur=None: True)
+
+    win.check_updates(quiet=True)
+    pump(1)
+
+    assert offered == [], "a scheduled check popped a dialog"
+    assert win._update_available == "99.0.0", "the scheduled check stopped recording it"
+
+
+def test_update_completion_offers_a_restart(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    restarted = []
+    monkeypatch.setattr(win, "_restart_argv",
+                        lambda: ["/usr/bin/python3", "/x/aimless.pyz", "gui"])
+    monkeypatch.setattr(win, "_restart_now", lambda argv: restarted.append(argv))
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.OK)
+
+    win._offer_restart("99.0.0")
+
+    assert restarted == [["/usr/bin/python3", "/x/aimless.pyz", "gui"]]
+
+
+def test_update_completion_falls_back_to_shutdown(gtk_app, monkeypatch):
+    """If we cannot work out how to relaunch, offer to shut down rather than promise a
+    restart that would fail after the daemon is already stopped."""
+    win = gtk_app["win"]
+    shut = []
+    monkeypatch.setattr(win, "_restart_argv", lambda: None)
+    monkeypatch.setattr(win, "_shutdown", lambda: shut.append(True))
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.YES)
+
+    win._offer_restart("99.0.0")
+
+    assert shut == [True], "no shutdown was offered when a restart was impossible"
+
+
+def test_update_completion_can_be_deferred(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    acted = []
+    monkeypatch.setattr(win, "_restart_now", lambda argv: acted.append("restart"))
+    monkeypatch.setattr(win, "_shutdown", lambda: acted.append("shutdown"))
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.CANCEL)
+
+    win._offer_restart("99.0.0")
+
+    assert acted == [], "Later must leave the running app alone"
+
+
+def test_restart_argv_is_none_when_the_launcher_is_missing(gtk_app, monkeypatch):
+    """Resolved before anything is torn down: a restart we cannot perform must not be
+    offered, or the user ends up with no app and no daemon."""
+    import sys
+
+    win = gtk_app["win"]
+    monkeypatch.setattr(sys, "argv", ["/nonexistent/aimless.pyz", "gui"])
+    assert win._restart_argv() is None
+
+    monkeypatch.setattr(sys, "argv", [__file__, "gui"])
+    argv = win._restart_argv()
+    assert argv and argv[0] == sys.executable and argv[-1] == "gui"
+
+
+def test_restart_stops_the_app_before_replacing_the_process(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    order = []
+
+    class FakeApp:
+        def quit(self):
+            order.append("quit")
+
+    win.app_ref = FakeApp()
+    monkeypatch.setattr(os, "execv", lambda path, argv: order.append("exec"))
+
+    win._restart_now(["/bin/true"])
+
+    assert order == ["quit", "exec"], (
+        "exec before stopping would leave the old daemon running under the new app")

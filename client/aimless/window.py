@@ -8,6 +8,8 @@ import base64
 import json
 import os
 import shutil
+import sys
+
 from datetime import datetime
 
 import gi
@@ -661,10 +663,16 @@ class AimlessWindow(Gtk.Window):
             self._refresh_update_ui()
             if not quiet:
                 if self._update_available:
+                    # An explicit check that finds something should offer it, not merely
+                    # colour a menu dot: making the user reopen the menu and click again
+                    # turns one decision into three clicks. The scheduled check stays
+                    # quiet, so nothing ever pops up on a timer.
                     self.activity.log(f"update available: {version}")
+                    self._confirm_update()
                 else:
                     self._info("You are up to date",
                                f"AIMless {client_version} is the newest release.")
+
 
         def fail(exc):
             self._update_busy = False
@@ -757,9 +765,8 @@ class AimlessWindow(Gtk.Window):
             # The daemon binary on disk is new; the running process is not.
             if self._update_mode() == "local" and self.supervisor is not None:
                 run_async(lambda: restart_daemon(self.supervisor))
-            self._info(f"Updated to {version}",
-                       "Restart AIMless to run the new version.\n\n"
-                       "The previous files were kept beside the new ones as .prev.")
+            self._offer_restart(version)
+
 
         def fail(exc):
             self._update_busy = False
@@ -767,6 +774,82 @@ class AimlessWindow(Gtk.Window):
             self._info("Update failed", f"{exc}\n\nNothing was replaced.")
 
         run_async(worker, on_done=done, on_error=fail)
+
+    def _restart_argv(self):
+        """The command that would relaunch this app, or None if it cannot be worked out.
+
+        Resolved before anything is torn down: offering a restart we cannot perform,
+        after the daemon has already been stopped, would leave the user with neither an
+        app nor a daemon and no way back.
+        """
+        try:
+            argv = list(sys.argv)
+            if not sys.executable or not argv or not argv[0]:
+                return None
+            if not os.path.exists(argv[0]):
+                return None
+            return [sys.executable] + argv
+        except Exception:
+            return None
+
+    def _offer_restart(self, version):
+        """The last step of an update, as one click rather than three.
+
+        The files are new and the daemon has been restarted, but this process is still
+        the old GUI, so nothing on screen has changed yet - which reads exactly like the
+        update did nothing.
+        """
+        nl = chr(10)
+        argv = self._restart_argv()
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE,
+                                text=f"Updated to {version}")
+        dlg.format_secondary_text(nl.join([
+            "The new files are in place and the daemon has been restarted, but this",
+            "window is still the old version.",
+            "",
+            "The previous files were kept beside the new ones as .prev.",
+        ]))
+        if argv:
+            dlg.add_button("Restart now", Gtk.ResponseType.OK)
+        dlg.add_button("Shut down", Gtk.ResponseType.YES)
+        dlg.add_button("Later", Gtk.ResponseType.CANCEL)
+        dlg.set_default_response(Gtk.ResponseType.OK if argv else Gtk.ResponseType.YES)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and argv:
+            self._restart_now(argv)
+        elif resp == Gtk.ResponseType.YES:
+            self._shutdown()
+
+    def _restart_now(self, argv):
+        """Stop cleanly, then replace this process with the new build.
+
+        exec keeps the same pid, so the tray icon, socket and lock are handed over
+        rather than duplicated. If it fails the daemon is already down, so say what to
+        do next instead of leaving a window that looks alive.
+        """
+        nl = chr(10)
+        self.activity.log("restarting into the new version")
+        if self.app_ref is not None:
+            try:
+                self.app_ref.quit()
+            except Exception:
+                pass
+        try:
+            os.execv(argv[0], argv)
+        except OSError as exc:
+            self._info("Restart failed",
+                       f"{exc}{nl}{nl}The daemon is stopped. Start AIMless again manually.")
+
+    def _shutdown(self):
+        self.activity.log("shutting down after the update")
+        if self.app_ref is not None:
+            self.app_ref.quit()
+        else:
+            self.destroy()
+
 
     def _set_route_icon(self, name):
         try:
