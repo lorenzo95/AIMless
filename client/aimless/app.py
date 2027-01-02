@@ -1172,18 +1172,28 @@ class AimlessApp:
             time.sleep(0.05)
         return False
 
+
+    def _surface_requests(self):
+        """Ask the window to show any queued contact request.
+
+        Requests can be raised by history replay, which has no live event to piggyback
+        on, so the poll has to drive the dialog. The window is only built once the
+        identity is unlocked, so its presence is the whole guard - this class has no
+        `locked` attribute (that is the tray icon's), and reaching for one took the
+        entire poll loop down with an AttributeError every five seconds, which is how a
+        queued request stayed invisible while the sender saw "delivered".
+        """
+        win = getattr(self, "window", None)
+        if win is not None:
+            win.surface_pending_requests()
+
     # -- main loop ----------------------------------------------------------
     def poll(self):
         if self.quitting:
             return GLib.SOURCE_REMOVE
         self._prune_history()
-        # Requests can also be raised by history replay, which has no live event to
-        # piggyback on. Without this a replayed message from a stranger would sit
-        # queued and unmentioned until something else woke the dialog. Cheap when
-        # nothing is pending: it returns straight away.
-        win = getattr(self, "window", None)
-        if win is not None and not self.locked:
-            win.surface_pending_requests()
+        self._surface_requests()
+
 
         if self.supervisor.external:
             if getattr(self, "_awaiting_connect", False):

@@ -3974,3 +3974,36 @@ def test_catchup_asks_about_journals_for_peers_we_never_added(gtk_app, monkeypat
     assert asked, "the catch-up poll never ran"
     assert stranger in asked[-1], "the poll never asked about the unknown journal"
 
+
+
+def test_poll_surfaces_queued_contact_requests():
+    """AimlessApp.poll is the only thing that shows a request raised by history
+    replay, and it had no test coverage at all - which is how a reference to a
+    `locked` attribute this class does not own (that is the tray icon's) shipped, and
+    took the whole five-second poll loop down with an AttributeError. A queued request
+    then stayed invisible while the sender happily showed "delivered".
+
+    The window is only built once the identity is unlocked, so its presence is the
+    entire guard; there is no lock flag on this class to consult.
+    """
+    from aimless.app import AimlessApp
+
+    calls = []
+    win = type("W", (), {"surface_pending_requests": lambda self: calls.append(1)})()
+    app = AimlessApp.__new__(AimlessApp)  # no __init__: poll's guard is all we exercise
+    app.quitting = False
+    app._prune_history = lambda: None
+    app.window = win
+    # external + awaiting-connect is poll's first early return, so the test stops
+    # there instead of needing the whole supervisor stack.
+    app.supervisor = type("S", (), {"external": True})()
+    app._awaiting_connect = True
+
+    assert app.poll() == GLib.SOURCE_CONTINUE
+    assert calls == [1], "poll never surfaced a queued contact request"
+
+    # Before the window exists (identity still locked) there is nothing to ask.
+    app.window = None
+    calls.clear()
+    assert app.poll() == GLib.SOURCE_CONTINUE
+    assert calls == [], "surfaced a request with no window to show it in"
