@@ -7,11 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1452,5 +1455,312 @@ func TestTailcatForgetKeepsHistory(t *testing.T) {
 		if got := peerRowCount(t, mailA.db, table, bHex); got != before[table] {
 			t.Fatalf("forget purged %s rows: %d -> %d (only RemovePeer may delete)", table, before[table], got)
 		}
+	}
+}
+
+// --- refused handshakes and approval without an address ---
+//
+// One-sided pairing was a silent dead end: a peer that has added us but whom we have not
+// added is refused by AllowClient, which happens before OnTCP runs. So no envelope arrived,
+// no contact prompt fired, and nothing anywhere recorded that anyone had even tried. These
+// tests pin both halves of the fix: the refusal has to be recorded, and an approval has to
+// be enough on its own.
+
+// tcRefusedHas reports whether the transport currently lists peerHex among its refusals.
+func tcRefusedHas(n *TailcatNode, peerHex string) bool {
+	for _, r := range n.RefusedPeers() {
+		if r.Node == peerHex {
+			return true
+		}
+	}
+	return false
+}
+
+// tcWaitRefused blocks until the transport records a refusal for peerHex and returns it. The
+// record is written on tailcat's handshake path, in a goroutine the test does not own, so it
+// is polled rather than assumed.
+func tcWaitRefused(t *testing.T, n *TailcatNode, peerHex string, timeout time.Duration) refusedPeer {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, r := range n.RefusedPeers() {
+			if r.Node == peerHex {
+				return r
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no refused entry for %s after %s (refused: %+v)", shortHex(peerHex), timeout, n.RefusedPeers())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// tcApproved reads back the persisted approvals. Approval has to be policy, like the roster
+// and the addresses are, or a restart silently un-approves the peer the user said yes to.
+func tcApproved(t *testing.T, dir string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "contacts.json"))
+	if err != nil {
+		t.Fatalf("read contacts.json: %v", err)
+	}
+	var cf contactsFile
+	if err := json.Unmarshal(data, &cf); err != nil {
+		t.Fatalf("parse contacts.json %s: %v", data, err)
+	}
+	return cf.Approved
+}
+
+// tcCountApproved is how many times a peer appears in the approval list: once, or the
+// idempotence claim is false and the file grows on every click.
+func tcCountApproved(list []string, peerHex string) int {
+	n := 0
+	for _, a := range list {
+		if a == peerHex {
+			n++
+		}
+	}
+	return n
+}
+
+// TestTailcatRefusedHandshakesAreRecorded is the observer half of the fix. The attempt is
+// made the way production makes it - the peer's own client dialling our server through the
+// relay, not a call into the hook - so a hook that recorded only when poked by hand would
+// still fail here.
+func TestTailcatRefusedHandshakesAreRecorded(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	if got := nodeA.RefusedPeers(); len(got) != 0 {
+		t.Fatalf("a node nobody tried to reach already reported refusals: %+v", got)
+	}
+
+	// One-sided: B added A, so B holds A's address and dials it. A holds nothing at all,
+	// which is the state that used to be invisible.
+	if err := mailB.RememberAddr(nodeA.Pub(), nodeA.Address()); err != nil {
+		t.Fatalf("RememberAddr B: %v", err)
+	}
+	delivered := make(chan []byte, 8)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("hello?")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	select {
+	case p := <-delivered:
+		t.Fatalf("a peer we never admitted delivered %q", p)
+	case <-time.After(2 * time.Second):
+	}
+
+	refused := tcWaitRefused(t, nodeA, bHex, 20*time.Second)
+	if refused.Last <= 0 || refused.Last > time.Now().UnixMilli() {
+		t.Fatalf("the refusal carries a timestamp that is not a recent time: %d", refused.Last)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("the peer recorded as refused is admitted")
+	}
+
+	// Admitting them settles the question the refusal was asking, so the entry leaves the
+	// list: a client still offering to approve a peer that already connects is lying.
+	nodeA.SetAdmittedPeers([]PeerID{nodeB.Pub()})
+	if tcRefusedHas(nodeA, bHex) {
+		t.Fatal("an admitted peer is still listed as refused")
+	}
+	// And the message that was stuck behind the refusal lands, which is what the record was
+	// for in the first place.
+	tcWaitPayload(t, delivered, "hello?", 30*time.Second)
+}
+
+// TestTailcatApproveAdmitsWithoutAnAddress is the core of what one-sided pairing needs:
+// Approve must admit a peer on its node key alone. A peer that never got past the handshake
+// never published a dial address, so an approval that needed one could never be honoured -
+// which is exactly how an Addrs-only projection stranded the sender.
+func TestTailcatApproveAdmitsWithoutAnAddress(t *testing.T) {
+	reg := tcRegion(t)
+	dirA := t.TempDir()
+	nodeA, mailA := tcMail(t, dirA, reg)
+	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("a stranger was admitted before anyone approved it")
+	}
+	if err := mailA.Approve(nodeB.Pub()); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("Approve did not admit the peer, so one-sided pairing is still a dead end")
+	}
+	// Approval is by key: no address appeared, because there is none to be had.
+	if addr := nodeA.addrFor(bHex); addr != "" {
+		t.Fatalf("Approve invented a dial address %q for a peer that never sent one", addr)
+	}
+	// It is policy, so it is persisted...
+	if got := tcCountApproved(tcApproved(t, dirA), bHex); got != 1 {
+		t.Fatalf("approval entries for the peer = %d, want 1", got)
+	}
+	// ...idempotent, so a client that sends the same yes twice does not grow the file...
+	if err := mailA.Approve(nodeB.Pub()); err != nil {
+		t.Fatalf("repeat Approve: %v", err)
+	}
+	if got := tcCountApproved(tcApproved(t, dirA), bHex); got != 1 {
+		t.Fatalf("approval entries after a repeat Approve = %d, want 1", got)
+	}
+	// ...and it survives a restart, because Attach republishes the policy from the file.
+	nodeA.Stop()
+	mailA.Close()
+	nodeA2, _ := tcMail(t, dirA, reg)
+	if !nodeA2.server.AllowClient(bKey) {
+		t.Fatal("the approval was lost across a restart")
+	}
+}
+
+// TestTailcatApproveDoesNotOverrideBlock pins the veto order. Blocking is the stronger
+// statement about a peer, so approving must never undo it - and a block that is later lifted
+// must not have cost the user the approval they gave before it.
+func TestTailcatApproveDoesNotOverrideBlock(t *testing.T) {
+	reg := tcRegion(t)
+	dirA := t.TempDir()
+	nodeA, mailA := tcMail(t, dirA, reg)
+	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	bHex := hex.EncodeToString(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	// Blocked first: the approval is refused with an error the user can read, rather than
+	// recorded and then overruled in silence.
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	if err := mailA.Approve(nodeB.Pub()); err == nil {
+		t.Fatal("Approve accepted a blocked peer, so approving quietly undoes a block")
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("Approve admitted a blocked peer")
+	}
+
+	// Lifting the block does not hand out admission by itself: the peer is still a stranger
+	// nobody approved.
+	if err := mailA.Unblock(nodeB.Pub()); err != nil {
+		t.Fatalf("Unblock: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("unblocking admitted a peer nobody approved")
+	}
+	if err := mailA.Approve(nodeB.Pub()); err != nil {
+		t.Fatalf("Approve after Unblock: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("an approved peer stayed refused after the block was lifted")
+	}
+
+	// The order that actually happens: approve, block to shut them out, unblock to let them
+	// back. The approval was the user's decision and the block was temporary, so unblocking
+	// has to restore admission with no second approval.
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block after Approve: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("blocking left an approved peer admitted")
+	}
+	if got := tcCountApproved(tcApproved(t, dirA), bHex); got != 1 {
+		t.Fatalf("blocking deleted the approval entry (count %d), so unblocking cannot restore it", got)
+	}
+	if err := mailA.Unblock(nodeB.Pub()); err != nil {
+		t.Fatalf("Unblock after Approve: %v", err)
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("unblocking did not restore an approved peer, so the approval was lost to the block")
+	}
+
+	// Forget is a stronger revocation than a block and must stay one: the approval goes with
+	// the rest of the record, or a declined peer quietly keeps reachability.
+	if err := mailA.Forget(nodeB.Pub()); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("Forget left an approved peer admitted")
+	}
+	if got := tcCountApproved(tcApproved(t, dirA), bHex); got != 0 {
+		t.Fatalf("Forget left %d approval entries behind, so the next sync re-admits them", got)
+	}
+}
+
+// TestTailcatRefusedPeersAgeOutAndAreCapped pins the read contract the status op depends on -
+// newest first, nothing past the window, at most refusedMax entries - and the write bound that
+// stops the map growing under a storm of retries. No relay is involved, so the timestamps are
+// set by hand: 24 hours of wall clock is not a test budget.
+func TestTailcatRefusedPeersAgeOutAndAreCapped(t *testing.T) {
+	now := time.Now().UnixMilli()
+	fresh := strings.Repeat("ab", 32)
+	aged := strings.Repeat("cd", 32)
+
+	// The window, on its own. It has to be a separate case: in the flood below the aged
+	// entry is also the oldest one, so the cap alone would drop it and the read would look
+	// correct with the window check removed entirely.
+	w := tcWatchNode()
+	w.mu.Lock()
+	w.refused = map[string]int64{
+		fresh: now,
+		aged:  now - refusedWindow.Milliseconds() - 1, // one millisecond past the window
+	}
+	w.mu.Unlock()
+	if got := w.RefusedPeers(); len(got) != 1 || got[0].Node != fresh || got[0].Last != now {
+		t.Fatalf("refused list = %+v, want only the entry inside the %s window", got, refusedWindow)
+	}
+
+	// Sorting and the cap, over a flood of fresh refusals.
+	n := tcWatchNode()
+	n.mu.Lock()
+	n.refused = map[string]int64{
+		"bb": now,
+		"aa": now - 1000,
+	}
+	for i := 0; i < 200; i++ {
+		raw := make([]byte, 32)
+		binary.BigEndian.PutUint64(raw[24:], uint64(1000+i))
+		n.refused[hex.EncodeToString(raw)] = now - 2000 - int64(i)
+	}
+	n.mu.Unlock()
+
+	got := n.RefusedPeers()
+	if len(got) != refusedMax {
+		t.Fatalf("refused list length = %d, want the cap %d", len(got), refusedMax)
+	}
+	if got[0].Node != "bb" || got[1].Node != "aa" {
+		t.Fatalf("newest refusals are not first: %+v", got[:2])
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i-1].Last < got[i].Last {
+			t.Fatalf("refused list is not newest-first at %d: %d before %d", i, got[i-1].Last, got[i].Last)
+		}
+	}
+
+	// Any node that can reach our relay can knock as often and under as many keys as it
+	// likes, so the record of being refused has to be bounded where it is written.
+	m := tcWatchNode()
+	for i := 0; i <= refusedMapMax; i++ {
+		var raw [32]byte
+		binary.BigEndian.PutUint64(raw[24:], uint64(i))
+		m.noteRefused(key.NodePublicFromRaw32(mem.B(raw[:])))
+	}
+	m.mu.Lock()
+	size := len(m.refused)
+	m.mu.Unlock()
+	if size > refusedMapMax {
+		t.Fatalf("the refusal map grew to %d entries, past its bound of %d", size, refusedMapMax)
+	}
+	if len(m.RefusedPeers()) == 0 {
+		t.Fatal("pruning refusals threw away every entry, including the newest")
 	}
 }

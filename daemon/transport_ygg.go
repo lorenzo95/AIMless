@@ -48,6 +48,12 @@ func (y *YggNode) AddPeerAddr(id PeerID, addr string) {}
 // interface contract rather than a silent approximation.
 func (y *YggNode) SetAdmittedPeers(ids []PeerID) {}
 
+// RefusedPeers is always nil for Yggdrasil: the mesh has no admission list to refuse
+// against, so nobody is ever turned away at a handshake and there is nothing to report.
+// Returning nil (rather than pretending) keeps "refused" out of the status reply, so a
+// client reads its absence as "this transport does not tell", exactly as with paths.
+func (y *YggNode) RefusedPeers() []refusedPeer { return nil }
+
 // ForgetPeer is a no-op for Yggdrasil: there is no dial address held for a peer and
 // no admission to withdraw, so the contacts removal in Mail is the whole revoke.
 func (y *YggNode) ForgetPeer(id PeerID) {}

@@ -190,6 +190,13 @@ func (m *Mail) Close() error {
 type contactsFile struct {
 	Contacts []string          `json:"contacts"`
 	Addrs    map[string]string `json:"addrs,omitempty"`
+	// Approved is the peers the user let reach us by node key alone, with no dial
+	// address ever exchanged. It exists for one-sided pairing: a peer that has added us
+	// is refused at the handshake, so we never get an address for it, and a projection
+	// built from Addrs alone could never admit it no matter how often the user said yes.
+	// Like the roster and the addresses it is policy, so it is persisted and so it
+	// survives a restart; the transport's admitted set stays a projection of it.
+	Approved []string `json:"approved,omitempty"`
 }
 
 func (m *Mail) contactsPath() string {
@@ -314,7 +321,7 @@ func (m *Mail) RemovePeer(pub ed25519.PublicKey) error {
 }
 
 // revokePeer is the shared half of Forget and RemovePeer: it drops the peer from
-// contacts.json (both the roster entry and the dial address), tells the transport to
+// contacts.json (the roster entry, the dial address and any approval), tells the transport to
 // forget them outright, and republishes the admitted set - which is what revokes their
 // admission and drops a live tunnel.
 //
@@ -337,10 +344,23 @@ func (m *Mail) revokePeer(pub ed25519.PublicKey) (bool, error) {
 		}
 		kept = append(kept, c)
 	}
-	if !hadAddr && !removed {
+	// An approval is part of what a revoke means. Forget is the user saying this peer gets
+	// nothing, and an entry left in Approved would be re-admitted by the projection a few
+	// lines below - the one bug that would make a declined request unreachable-proof.
+	keptApproved := make([]string, 0, len(cf.Approved))
+	hadApproval := false
+	for _, a := range cf.Approved {
+		if a == peerHex {
+			hadApproval = true
+			continue
+		}
+		keptApproved = append(keptApproved, a)
+	}
+	if !hadAddr && !removed && !hadApproval {
 		return false, nil // never known: nothing to revoke
 	}
 	cf.Contacts = kept
+	cf.Approved = keptApproved
 	delete(cf.Addrs, peerHex)
 	if err := m.persistContacts(cf); err != nil {
 		return false, err
@@ -425,24 +445,78 @@ func (m *Mail) Unblock(pub ed25519.PublicKey) error {
 	if err := m.persistBlocked(blocked); err != nil {
 		return err
 	}
-	// Unblocking restores admission from the dial address that blocking kept on
-	// purpose, so a restored relationship needs no fresh invite exchange.
+	// Unblocking restores whatever else the policy supports: the dial address that
+	// blocking kept on purpose, and an approval the peer held before it was blocked. A
+	// restored relationship should need no fresh invite exchange.
 	m.syncAdmission()
 	return nil
 }
 
-// syncAdmission republishes the transport's admitted set from policy: every peer
-// we hold a dial address for, minus the blocked list. It is the only path by
-// which admission changes, and every write to that policy ends with it, which is
-// what keeps the KeySet a projection of a single source of truth rather than a
-// second list that has to be kept in step by hand.
+// Approve admits a peer by node key alone, with no dial address known for it. It is the
+// "yes, I want to hear from that stranger" half of one-sided pairing: the peer has added
+// us, we refused its handshake, it appears in the status op's refused list, and approving
+// it here is enough to let it through - after which its messages, and the contact request
+// they carry, can actually reach us.
 //
-// It is idempotent by construction, so it is equally safe to call at startup and
-// from a block: republishing an unchanged policy changes nothing.
+// It persists and it is idempotent. An approval that evaporated on restart would put the
+// peer back to being refused with no explanation, and the client has no way to tell the
+// user which of its earlier yeses the daemon forgot.
 //
-// A failed contacts read must not publish an empty set, which would lock out
-// every buddy because a file could not be read. The last published set is kept
-// instead, mirroring how Attach already treats a failed read.
+// A blocked peer cannot be approved, and that is an error rather than a silent no-op: the
+// two are opposite decisions about the same peer, and recording an approval that the block
+// then overrules would leave the user looking at a peer in the approved list that still
+// never connects. Unblock first, then decide again.
+func (m *Mail) Approve(pub ed25519.PublicKey) error {
+	peerHex := hex.EncodeToString(pub)
+	if m.IsBlockedHex(peerHex) {
+		return fmt.Errorf("peer is blocked")
+	}
+	cf, err := m.loadContactsFile()
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, a := range cf.Approved {
+		if a == peerHex {
+			found = true
+			break
+		}
+	}
+	if !found {
+		cf.Approved = append(cf.Approved, peerHex)
+	}
+	if err := m.persistContacts(cf); err != nil {
+		return err
+	}
+	// Republished even when the entry was already there: an unchanged policy is a no-op
+	// for the transport, and it heals the case where the file says approved but the
+	// running admission list does not.
+	m.syncAdmission()
+	return nil
+}
+
+// syncAdmission republishes the transport's admitted set from policy: every peer we
+// hold a dial address for, plus every peer the user approved by key alone, minus the
+// blocked list. It is the only path by which admission changes, and every write to that
+// policy ends with it, which is what keeps the KeySet a projection of a single source of
+// truth rather than a second list that has to be kept in step by hand.
+//
+// Approved is what makes one-sided pairing possible at all. A peer that has added us but
+// whom we have not added is refused during the handshake, so we never learn a dial address
+// for it, and an Addrs-only projection could never admit it however often the user said
+// yes. Approval is by node key - which on tailcat IS the PeerID - so nothing has to be
+// exchanged first: letting them reach us needs only their key, while us reaching them
+// still needs an address, which is exactly what a refused handshake prevents.
+//
+// Blocked is subtracted last, so it beats both lists. Approving a blocked peer must not
+// quietly undo a block (and re-adding an address must not either); blocking is the veto.
+//
+// It is idempotent by construction, so it is equally safe to call at startup and from a
+// block: republishing an unchanged policy changes nothing.
+//
+// A failed contacts read must not publish an empty set, which would lock out every buddy
+// because a file could not be read. The last published set is kept instead, mirroring how
+// Attach already treats a failed read.
 func (m *Mail) syncAdmission() {
 	n := m.nodeRef()
 	if n == nil {
@@ -452,14 +526,25 @@ func (m *Mail) syncAdmission() {
 	if err != nil {
 		return
 	}
-	ids := make([]PeerID, 0, len(cf.Addrs))
-	for peerHex := range cf.Addrs {
+	seen := make(map[string]struct{}, len(cf.Addrs)+len(cf.Approved))
+	ids := make([]PeerID, 0, len(cf.Addrs)+len(cf.Approved))
+	admit := func(peerHex string) {
+		if _, done := seen[peerHex]; done {
+			return // in both lists: one decision, one publish
+		}
+		seen[peerHex] = struct{}{}
 		if m.IsBlockedHex(peerHex) {
-			continue
+			return
 		}
 		if b, err := hex.DecodeString(peerHex); err == nil && len(b) == ed25519.PublicKeySize {
 			ids = append(ids, PeerID(b))
 		}
+	}
+	for peerHex := range cf.Addrs {
+		admit(peerHex)
+	}
+	for _, peerHex := range cf.Approved {
+		admit(peerHex)
 	}
 	n.SetAdmittedPeers(ids)
 }

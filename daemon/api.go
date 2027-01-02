@@ -68,6 +68,7 @@ type apiMessage struct {
 	Region          RegionInfo        `json:"region,omitempty"`
 	Regions         []RegionInfo      `json:"regions,omitempty"`
 	Paths           []peerPath        `json:"paths,omitempty"`
+	Refused         []refusedPeer     `json:"refused,omitempty"`
 	RestartRequired bool              `json:"restart_required,omitempty"`
 }
 
@@ -191,6 +192,7 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 			Region:       region,
 			Regions:      regions,
 			Paths:        s.node.PeerPaths(),
+			Refused:      s.node.RefusedPeers(),
 		})
 	case "send":
 		s.handleSend(conn, req)
@@ -214,6 +216,8 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.handleBlock(conn, req, true)
 	case "unblock":
 		s.handleBlock(conn, req, false)
+	case "approve":
+		s.handleApprove(conn, req)
 	case "forget":
 		s.handleForget(conn, req)
 	case "remove":
@@ -524,6 +528,29 @@ func (s *APIServer) handleForget(conn *apiConn, req apiMessage) {
 		return
 	}
 	s.replyReq(conn, req, apiMessage{Op: "forgotten", To: req.To})
+}
+
+// handleApprove is the consent half of a refused handshake: the user saw a peer in the
+// status op's refused list and said yes to it, so its node key is admitted even though we
+// hold no dial address for it. That asymmetry is the whole point - a peer that has added us
+// but whom we have not never gets far enough to publish an address, so approval has to work
+// on the key alone. Reaching them in return still needs an address, which arrives with their
+// first message once the handshake is let through.
+func (s *APIServer) handleApprove(conn *apiConn, req apiMessage) {
+	keyBytes, err := hex.DecodeString(req.To)
+	if err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "bad key hex: " + err.Error()})
+		return
+	}
+	if len(keyBytes) != ed25519.PublicKeySize {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: fmt.Sprintf("key must be %d hex chars", 2*ed25519.PublicKeySize)})
+		return
+	}
+	if err := s.mail.Approve(ed25519.PublicKey(keyBytes)); err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "approve failed: " + err.Error()})
+		return
+	}
+	s.replyReq(conn, req, apiMessage{Op: "approved", To: req.To})
 }
 
 // handleRemove is the API half of removing a buddy: unlike forget, which is the

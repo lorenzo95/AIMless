@@ -167,7 +167,14 @@ type TailcatNode struct {
 	// KeySet has no list accessor and cannot be replaced wholesale: it holds a
 	// mutex that the server keeps a pointer into via the Contains hook. Guarded
 	// by mu. It is bookkeeping, never policy - Mail decides who belongs here.
-	admitted       map[string]key.NodePublic
+	admitted map[string]key.NodePublic
+	// refused records peers that tried to dial our server and were turned away by the
+	// AllowClient hook: node key hex -> unix ms of the last attempt. It exists because a
+	// refused handshake is otherwise silent - OnTCP never runs, so no message arrives, no
+	// contact prompt fires, and the sender sits on "sending..." while the receiver has no
+	// idea anyone tried. That is one-sided pairing. It is bookkeeping for the status op,
+	// never policy: it admits nobody. Guarded by mu, bounded by noteRefused.
+	refused        map[string]int64
 	logger         *aimlessLogger
 	relay          RelayConfig
 	derpMapURL     string
@@ -252,6 +259,7 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 		derpMapURL:  derpMapURL,
 		addrs:       make(map[string]string),
 		admitted:    make(map[string]key.NodePublic),
+		refused:     make(map[string]int64),
 		clients:     make(map[string]*tailcat.Client),
 		conns:       make(map[string]net.Conn),
 		connects:    make(map[string]chan struct{}),
@@ -281,7 +289,7 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 func (t *TailcatNode) startServer(region *tailcfg.DERPRegion, regionID int, derpMapURL string) error {
 	logf := func(format string, args ...any) { t.logger.Printf(format, args...) }
 	t.server = &tailcat.Server{
-		AllowClient:  t.allowed.Contains,
+		AllowClient:  t.allowClient, // must stay non-nil; see allowClient
 		Key:          t.serverKey(),
 		PresharedKey: t.psk,
 		Region:       region,
@@ -496,6 +504,10 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 			continue
 		}
 		t.allowed.Add(np)
+		// Admitting someone settles the question their refusal was asking. Leaving the
+		// entry behind would keep offering the user a peer to approve that already works,
+		// and a record whose subject has changed status is not an audit trail.
+		delete(t.refused, peerHex)
 	}
 	t.admitted = want
 	t.mu.Unlock()
@@ -509,6 +521,107 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 		t.evictConn(r.peerHex, r.conn)
 		t.logger.Printf("tailcat: admission revoked for %s - dropped the tunnel", shortHex(r.peerHex))
 	}
+}
+
+// refusedWindow is how long a refused handshake stays reportable. One-sided pairing
+// needs the attempt to outlive the moment it happened - the user may not open the client
+// for hours - but a permanent record of every stranger that knocked is a history nobody
+// asked for and a map nobody shrinks.
+const refusedWindow = 24 * time.Hour
+
+// refusedMax is how many refusals RefusedPeers reports, newest attempt first. It bounds
+// the status reply; the write path bounds the map.
+const refusedMax = 64
+
+// refusedMapMax is how far the refused map may grow before a write prunes it. It is
+// looser than refusedMax on purpose: pruning on every insert would be an O(n) walk on the
+// handshake path, and the read already reports only the newest refusedMax.
+const refusedMapMax = 4 * refusedMax
+
+// allowClient is the server's admission hook. It reports exactly what the admitted set
+// says and, when it says no, records the attempt - so a refusal shows up in status instead
+// of vanishing into the relay.
+//
+// The decision is unchanged in every case: it is still t.allowed.Contains, and nothing
+// here can admit a peer that policy has not published. Recording happens only on the false
+// path and takes mu for a single map store. tailcat calls this during the handshake, so
+// the hook must stay cheap and must never call back into the transport under the lock.
+func (t *TailcatNode) allowClient(k key.NodePublic) bool {
+	if t.allowed.Contains(k) {
+		return true
+	}
+	t.noteRefused(k)
+	return false
+}
+
+// noteRefused records that a peer was turned away at the handshake.
+func (t *TailcatNode) noteRefused(k key.NodePublic) {
+	raw := k.Raw32()
+	peerHex := hex.EncodeToString(raw[:])
+	now := time.Now().UnixMilli()
+	t.mu.Lock()
+	if t.refused == nil {
+		t.refused = make(map[string]int64)
+	}
+	t.refused[peerHex] = now
+	if len(t.refused) > refusedMapMax {
+		t.pruneRefusedLocked(now)
+	}
+	t.mu.Unlock()
+}
+
+// pruneRefusedLocked drops refusals that aged out of the window and, if the map is still
+// over the report cap, the oldest ones. Any node that can reach our relay can knock as
+// often and under as many keys as it likes, so without a bound the record of being refused
+// becomes a way to grow our memory. Callers hold mu.
+func (t *TailcatNode) pruneRefusedLocked(now int64) {
+	cutoff := now - refusedWindow.Milliseconds()
+	for peerHex, last := range t.refused {
+		if last < cutoff {
+			delete(t.refused, peerHex)
+		}
+	}
+	for len(t.refused) > refusedMax {
+		oldest, oldestAt := "", int64(0)
+		for peerHex, last := range t.refused {
+			if oldest == "" || last < oldestAt {
+				oldest, oldestAt = peerHex, last
+			}
+		}
+		delete(t.refused, oldest)
+	}
+}
+
+// RefusedPeers is the status op's "refused" list: peers we turned away at the handshake,
+// newest attempt first. Entries past refusedWindow are skipped here rather than deleted, so
+// reading status stays a read, and the result is capped at refusedMax so a client never has
+// to render a flood of retries.
+//
+// The hex is the node key, which on this transport IS the PeerID, so an entry can be passed
+// straight to the approve op. That is the point: approval by key alone, with no dial address
+// ever exchanged, which is all one-sided pairing has to work with.
+func (t *TailcatNode) RefusedPeers() []refusedPeer {
+	now := time.Now().UnixMilli()
+	cutoff := now - refusedWindow.Milliseconds()
+	t.mu.Lock()
+	out := make([]refusedPeer, 0, len(t.refused))
+	for peerHex, last := range t.refused {
+		if last < cutoff {
+			continue
+		}
+		out = append(out, refusedPeer{Node: peerHex, Last: last})
+	}
+	t.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Last != out[j].Last {
+			return out[i].Last > out[j].Last
+		}
+		return out[i].Node < out[j].Node
+	})
+	if len(out) > refusedMax {
+		out = out[:refusedMax]
+	}
+	return out
 }
 
 // ForgetPeer removes the peer from every transport registry: dial address, admitted

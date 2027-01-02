@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -566,5 +567,171 @@ func TestAPIRemoveOp(t *testing.T) {
 	client.send(t, apiMessage{Op: "remove", To: strings.Repeat("ab", 10)})
 	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "key must be 64 hex chars") {
 		t.Fatalf("short key remove = %+v, want a key length error", resp)
+	}
+}
+
+// --- the approve op, and the refused list on status ---
+
+// refusedNode is a Transport that reports a fixed refused list. Only the tailcat transport
+// can refuse a handshake for real - Yggdrasil has no admission list to refuse against - so
+// the status plumbing is exercised through a stub answering the one method the handler calls.
+// An "integration" version on this transport could only ever prove that nil stays empty.
+type refusedNode struct {
+	Transport
+	refused []refusedPeer
+}
+
+func (r *refusedNode) RefusedPeers() []refusedPeer { return r.refused }
+
+// apiApproved reads back the approvals persisted by the fixture's Mail.
+func apiApproved(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read contacts file: %v", err)
+	}
+	var cf contactsFile
+	if err := json.Unmarshal(data, &cf); err != nil {
+		t.Fatalf("parse contacts file %s: %v", data, err)
+	}
+	return cf.Approved
+}
+
+// apiCountApproved is how many times a peer appears in the persisted approval list.
+func apiCountApproved(list []string, peerHex string) int {
+	n := 0
+	for _, a := range list {
+		if a == peerHex {
+			n++
+		}
+	}
+	return n
+}
+
+// TestAPIApproveOp pins the dispatch and validation of the new op: "approve" must reach
+// Mail.Approve and answer "approved" rather than fall through to another handler, must persist
+// the approval as policy, must be idempotent, must refuse to override a block, and must reject
+// a malformed key exactly as forget and remove do. What approval does to the network is the
+// tailcat transport's own test.
+func TestAPIApproveOp(t *testing.T) {
+	_, api, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	pub := randomPub(t)
+	pubHex := hex.EncodeToString(pub)
+
+	client.send(t, apiMessage{Op: "approve", To: pubHex, Id: "ap1"})
+	resp := client.read(t, 5*time.Second)
+	if resp.Op != "approved" {
+		t.Fatalf("op = %s, want approved (routed elsewhere?): %+v", resp.Op, resp)
+	}
+	if resp.To != pubHex {
+		t.Fatalf("approved to = %s, want %s", resp.To, pubHex)
+	}
+	if resp.Id != "ap1" {
+		t.Fatalf("id = %s, want the request id echoed back", resp.Id)
+	}
+	// Persisted, not just applied: an approval that only lived in the running transport
+	// would evaporate on restart and leave the peer refused again, with no explanation.
+	if got := apiCountApproved(apiApproved(t, api.mail.contactsPath()), pubHex); got != 1 {
+		t.Fatalf("approval entries = %d, want 1", got)
+	}
+	// Idempotent, so a client that retries the same yes does not grow the file.
+	client.send(t, apiMessage{Op: "approve", To: pubHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "approved" {
+		t.Fatalf("second approve op = %s, want approved (idempotent)", resp.Op)
+	}
+	if got := apiCountApproved(apiApproved(t, api.mail.contactsPath()), pubHex); got != 1 {
+		t.Fatalf("approval entries after a repeat approve = %d, want 1", got)
+	}
+
+	// A blocked peer cannot be approved. Answering "approved" here would tell the user their
+	// yes counted while the block quietly overruled it.
+	blocked := randomPub(t)
+	blockedHex := hex.EncodeToString(blocked)
+	client.send(t, apiMessage{Op: "block", To: blockedHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "blocked" {
+		t.Fatalf("block op = %s, want blocked", resp.Op)
+	}
+	client.send(t, apiMessage{Op: "approve", To: blockedHex})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "peer is blocked") {
+		t.Fatalf("approve on a blocked peer = %+v, want a peer is blocked error", resp)
+	}
+	if got := apiCountApproved(apiApproved(t, api.mail.contactsPath()), blockedHex); got != 0 {
+		t.Fatalf("the rejected approve still recorded %d approval entries", got)
+	}
+
+	// Validation is forget's and remove's, unchanged.
+	client.send(t, apiMessage{Op: "approve", To: "not-hex"})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "bad key hex") {
+		t.Fatalf("bad hex approve = %+v, want a bad key hex error", resp)
+	}
+	client.send(t, apiMessage{Op: "approve", To: strings.Repeat("ab", 10)})
+	if resp := client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "key must be 64 hex chars") {
+		t.Fatalf("short key approve = %+v, want a key length error", resp)
+	}
+}
+
+// TestAPIStatusCarriesRefused pins the wire contract the client needs: the refused list
+// reaches the status reply, under the field names it reads. The raw JSON is checked as well as
+// the struct, because a renamed field is invisible to a test that shares apiMessage with the
+// daemon.
+func TestAPIStatusCarriesRefused(t *testing.T) {
+	dir := t.TempDir()
+	node, err := StartNode(dir, nil, nil, quietLogger())
+	if err != nil {
+		t.Fatalf("start node: %v", err)
+	}
+	t.Cleanup(node.Stop)
+	mail := newTestMail(t, dir, node)
+	presence := NewPresence(mail, 250*time.Millisecond)
+	presence.Start()
+	sock := t.TempDir() + "/api.sock"
+	peerHex := strings.Repeat("cd", 32)
+	last := time.Now().UnixMilli()
+	fake := &refusedNode{Transport: &YggNode{node}, refused: []refusedPeer{{Node: peerHex, Last: last}}}
+	api, err := NewAPIServer(fake, mail, presence, sock, filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("start api: %v", err)
+	}
+	t.Cleanup(func() { api.Close() })
+
+	client := dialAPI(t, sock)
+	client.send(t, apiMessage{Op: "status", Id: "st1"})
+	client.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := client.r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read api: %v", err)
+	}
+	for _, want := range []string{`"refused"`, `"node":"` + peerHex + `"`, fmt.Sprintf(`"last":%d`, last)} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("status reply is missing %s: %s", want, line)
+		}
+	}
+	var resp apiMessage
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("parse api line %q: %v", line, err)
+	}
+	if resp.Op != "status" || resp.Id != "st1" {
+		t.Fatalf("status reply = %+v, want status with the request id", resp)
+	}
+	if len(resp.Refused) != 1 || resp.Refused[0].Node != peerHex || resp.Refused[0].Last != last {
+		t.Fatalf("refused = %+v, want the one entry the transport reported", resp.Refused)
+	}
+}
+
+// TestAPIStatusOmitsRefusedWithoutAny checks the other half of the contract a client has to
+// code against: a transport with nobody refused leaves the field out entirely rather than
+// sending an empty list, exactly as it does for paths.
+func TestAPIStatusOmitsRefusedWithoutAny(t *testing.T) {
+	_, _, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	client.send(t, apiMessage{Op: "status"})
+	client.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := client.r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read api: %v", err)
+	}
+	if strings.Contains(line, `"refused"`) {
+		t.Fatalf("status carried a refused list with nothing in it: %s", line)
 	}
 }

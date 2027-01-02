@@ -54,6 +54,21 @@ type peerPath struct {
 	At int64 `json:"at,omitempty"`
 }
 
+// refusedPeer is one entry of the status op's "refused" list: a peer that tried to
+// dial our tailcat server and was turned away by the AllowClient hook, which happens
+// before any packet reaches us. It is how the daemon notices one-sided pairing -
+// someone who has added us but whom we have not added is dropped at the handshake, so
+// nothing else about them ever surfaces. Only the tailcat transport can report it (the
+// Yggdrasil mesh has no admission list to refuse against), so the field is absent there.
+type refusedPeer struct {
+	// Node is the peer's node key in hex - the same 64-char form the rest of the
+	// API uses for a peer id, so the client can pass it straight to approve.
+	Node string `json:"node"`
+	// Last is unix ms of the most recent refused attempt. Entries older than a day
+	// are dropped at read time.
+	Last int64 `json:"last"`
+}
+
 // Transport is the daemon's network boundary. mail.go sends and receives
 // through it, api.go reads identity and peer/relay state from it, and main.go
 // constructs it. Two implementations: YggNode (default, build tag !tailcat) and
@@ -99,6 +114,12 @@ type Transport interface {
 	// widens or narrows the set on its own. Yggdrasil has no admission concept
 	// and ignores it, which is why blocking there stays mail-layer only.
 	SetAdmittedPeers(ids []PeerID)
+	// RefusedPeers reports peers that were turned away at the handshake, newest
+	// attempt first (tailcat only). One-sided pairing is otherwise invisible: a peer
+	// that has added us is dropped before OnTCP runs, so no message, no prompt and no
+	// peer entry ever mentions it. The list is what the user approves from. A
+	// transport with no admission list returns nil and the status op omits the field.
+	RefusedPeers() []refusedPeer
 	// ForgetPeer removes every trace of a peer from the transport: its dial address,
 	// its admission and any live session. This is deliberately separate from
 	// SetAdmittedPeers, because the two revocations mean different things. Blocking
