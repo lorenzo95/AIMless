@@ -4239,3 +4239,73 @@ def test_restart_stops_the_app_before_replacing_the_process(gtk_app, monkeypatch
 
     assert order == ["quit", "exec"], (
         "exec before stopping would leave the old daemon running under the new app")
+
+
+def test_update_confirm_offers_update_and_restart_in_one_click(gtk_app, monkeypatch):
+    """The whole point: one dialog, one button, and it ends restarted. Asking again
+    after the update finished is the third click this removes."""
+    from aimless import update as updatemod
+
+    win = gtk_app["win"]
+    labels = []
+    monkeypatch.setattr(Gtk.MessageDialog, "add_button",
+                        lambda self, text, resp: labels.append(text))
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.OK)
+    monkeypatch.setattr(updatemod, "targets", lambda sup=None: [("aimless.pyz", "/tmp/x")])
+    argv = ["/usr/bin/python3", "/x/aimless.pyz", "gui"]
+    monkeypatch.setattr(win, "_restart_argv", lambda: argv)
+    applied = []
+    monkeypatch.setattr(win, "_apply_update",
+                        lambda v, w, restart=None: applied.append((v, restart)))
+    win._update_available = "99.0.0"
+
+    win._confirm_update()
+
+    assert "Update and restart" in labels, labels
+    assert applied == [("99.0.0", argv)], "the restart was not carried into the update"
+
+
+def test_update_confirm_does_not_promise_a_restart_it_cannot_do(gtk_app, monkeypatch):
+    """If we cannot work out how to relaunch, the button must not say we will."""
+    from aimless import update as updatemod
+
+    win = gtk_app["win"]
+    labels = []
+    monkeypatch.setattr(Gtk.MessageDialog, "add_button",
+                        lambda self, text, resp: labels.append(text))
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.OK)
+    monkeypatch.setattr(updatemod, "targets", lambda sup=None: [("aimless.pyz", "/tmp/x")])
+    monkeypatch.setattr(win, "_restart_argv", lambda: None)
+    applied = []
+    monkeypatch.setattr(win, "_apply_update",
+                        lambda v, w, restart=None: applied.append((v, restart)))
+    win._update_available = "99.0.0"
+
+    win._confirm_update()
+
+    assert "Update now" in labels and "Update and restart" not in labels, labels
+    assert applied == [("99.0.0", None)]
+
+
+def test_a_chosen_restart_skips_the_second_dialog(gtk_app, monkeypatch):
+    """Having answered 'Update and restart', being asked again afterwards is the click
+    the user objected to."""
+    from aimless import update as updatemod
+    from aimless import window as windowmod
+
+    win = gtk_app["win"]
+    restarted, offered = [], []
+    monkeypatch.setattr(win, "_restart_now", lambda argv: restarted.append(argv))
+    monkeypatch.setattr(win, "_offer_restart", lambda v: offered.append(v))
+    monkeypatch.setattr(windowmod, "restart_daemon", lambda *a, **k: None)
+    monkeypatch.setattr(updatemod, "manifest", lambda v, timeout=None: {})
+    monkeypatch.setattr(updatemod, "stage",
+                        lambda v, w, s, on_progress=None, timeout=None: [])
+    monkeypatch.setattr(updatemod, "install", lambda staged, keep_backup=True: None)
+    win._update_busy = False
+
+    win._apply_update("99.0.0", [], restart=["/bin/true"])
+    pump(1)
+
+    assert restarted == [["/bin/true"]], "the chosen restart did not happen"
+    assert offered == [], "asked about restarting after restart was already chosen"

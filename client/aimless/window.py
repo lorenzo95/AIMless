@@ -715,33 +715,40 @@ class AimlessWindow(Gtk.Window):
         m = self._update_mode()
         wanted = updatemod.targets(self.supervisor)
         names = "\n".join(f"  - {name}" for name, _dest in wanted)
+        nl = chr(10)
+        argv = self._restart_argv()
         if m == "remote":
-            body = (f"AIMless {version} is available.\n\n"
-                    f"This will replace the GUI only:\n{names}\n\n"
-                    "Your daemon runs on another host over SSH and cannot be updated from"
-                    " here. Update it there to the same version, or the client and daemon"
-                    " may stop understanding each other.\n\n"
-                    "Restart AIMless afterwards to run the new GUI.")
+            parts = [f"AIMless {version} is available.",
+                     f"This will replace the GUI only:{nl}{names}",
+                     "Your daemon runs on another host over SSH and cannot be updated from"
+                     " here. Update it there to the same version, or the client and daemon"
+                     " may stop understanding each other."]
         else:
-            body = (f"AIMless {version} is available.\n\n"
-                    f"This will replace:\n{names}\n\n"
-                    "Each download is checked against the release's published checksum"
-                    " before anything is replaced, and the current files are kept as"
-                    " .prev.\n\nThe daemon will be restarted, which briefly drops live"
-                    " connections. Restart AIMless afterwards to run the new GUI.")
+            parts = [f"AIMless {version} is available.",
+                     f"This will replace:{nl}{names}",
+                     "Each download is checked against the release's published checksum"
+                     " before anything is replaced, and the current files are kept as .prev.",
+                     "The daemon will be restarted, which briefly drops live connections."]
+        # Say which of the two endings this button leads to. Promising a restart we
+        # cannot perform is worse than asking for one.
+        parts.append("AIMless restarts itself afterwards, so this window closes and reopens."
+                     if argv else
+                     "Restart AIMless afterwards to run the new GUI.")
         dlg = Gtk.MessageDialog(transient_for=self, modal=True,
                                 message_type=Gtk.MessageType.QUESTION,
                                 buttons=Gtk.ButtonsType.NONE,
                                 text=f"Update to {version}?")
-        dlg.format_secondary_text(body)
+        dlg.format_secondary_text((nl + nl).join(parts))
         dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dlg.add_button("Update now", Gtk.ResponseType.OK)
+        dlg.add_button("Update and restart" if argv else "Update now", Gtk.ResponseType.OK)
         resp = dlg.run()
         dlg.destroy()
         if resp == Gtk.ResponseType.OK:
-            self._apply_update(version, wanted)
+            self._apply_update(version, wanted, restart=argv)
 
-    def _apply_update(self, version, wanted):
+
+    def _apply_update(self, version, wanted, restart=None):
+
         if self._update_busy:
             return
         self._update_busy = True
@@ -765,8 +772,12 @@ class AimlessWindow(Gtk.Window):
             # The daemon binary on disk is new; the running process is not.
             if self._update_mode() == "local" and self.supervisor is not None:
                 run_async(lambda: restart_daemon(self.supervisor))
-            self._offer_restart(version)
-
+            if restart:
+                # "Update and restart" was the whole question, so restarting is the
+                # answer rather than another dialog asking the same thing.
+                self._restart_now(restart)
+            else:
+                self._offer_restart(version)
 
         def fail(exc):
             self._update_busy = False
