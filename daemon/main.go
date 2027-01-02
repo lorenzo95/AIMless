@@ -77,6 +77,43 @@ type configFile struct {
 	Peers  *[]string    `json:"peers,omitempty"`
 	Listen []string     `json:"listen,omitempty"`
 	Relay  *RelayConfig `json:"relay,omitempty"`
+	// AllowlistOnly is the opt-in strict admission policy: when true the transport admits
+	// only the peers the contacts layer lists; when false (the default) anyone who can
+	// complete a tailcat handshake may connect and only blocked peers are refused. An
+	// absent key and a false one mean the same thing, so an install whose config.json
+	// predates the field keeps working without a migration.
+	AllowlistOnly bool `json:"allowlist_only,omitempty"`
+}
+
+// configPathIn is the daemon's config.json inside a data directory. The peer list, the
+// relay block and the admission policy all share that one file, so every writer has to
+// read-modify-write it rather than replace it.
+func configPathIn(datadir string) string {
+	return filepath.Join(datadir, "config.json")
+}
+
+// loadAllowlistOnly reads the persisted admission policy. It defaults to false when the
+// field is absent (every install predating it, and a fresh datadir) and when the config
+// cannot be read: an unreadable file must not silently narrow access, and the open
+// default is the behaviour the user is entitled to expect from a file they never edited.
+func loadAllowlistOnly(datadir string) bool {
+	cfg, err := loadConfig(configPathIn(datadir))
+	if err != nil {
+		return false
+	}
+	return cfg.AllowlistOnly
+}
+
+// saveAllowlistOnly persists the admission policy, leaving the rest of config.json
+// (peers, listen, relay) exactly as it was.
+func saveAllowlistOnly(datadir string, on bool) error {
+	path := configPathIn(datadir)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return err
+	}
+	cfg.AllowlistOnly = on
+	return saveConfig(path, cfg)
 }
 
 func saveConfig(path string, cfg *configFile) error {
@@ -137,7 +174,7 @@ func run(datadir, apiPath, peersFlag, listenFlag string, retryInterval, probeInt
 		return err
 	}
 
-	cfg, err := loadConfig(filepath.Join(datadir, "config.json"))
+	cfg, err := loadConfig(configPathIn(datadir))
 	if err != nil {
 		return err
 	}
@@ -183,7 +220,7 @@ func run(datadir, apiPath, peersFlag, listenFlag string, retryInterval, probeInt
 	if apiPath == "" {
 		apiPath = filepath.Join(datadir, "api.sock")
 	}
-	api, err := NewAPIServer(node, mail, presence, apiPath, filepath.Join(datadir, "config.json"))
+	api, err := NewAPIServer(node, mail, presence, apiPath, configPathIn(datadir))
 	if err != nil {
 		return err
 	}

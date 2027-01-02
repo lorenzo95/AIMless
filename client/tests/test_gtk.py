@@ -4078,3 +4078,58 @@ def test_a_dialog_failure_puts_the_request_back(gtk_app, monkeypatch):
     assert [q["node"] for q in win.session.cache.pending()] == [node], (
         "a failed dialog swallowed the request")
     assert not getattr(win, "_request_open", False), "the prompt is stuck open"
+
+
+def test_preferences_admission_switch_reads_the_daemon(gtk_app, monkeypatch):
+    """The policy is daemon state, not a local preference, so the switch has to show
+    what the daemon actually has - and must not look usable before it knows."""
+    win = gtk_app["win"]
+    monkeypatch.setattr(win.session.client, "admission", lambda: True)
+    dlg = win._build_preferences_dialog()
+    try:
+        assert not win._admission_switch.get_sensitive(), (
+            "offered a policy it had not read yet")
+        pump(1)
+        assert win._admission_switch.get_active() is True
+        assert win._admission_switch.get_sensitive()
+        assert "Only buddies" in win._admission_note.get_text()
+    finally:
+        dlg.destroy()
+
+
+def test_preferences_admission_switch_writes_through(gtk_app, monkeypatch):
+    win = gtk_app["win"]
+    monkeypatch.setattr(win.session.client, "admission", lambda: False)
+    calls = []
+    monkeypatch.setattr(win.session.client, "set_admission",
+                        lambda on: calls.append(on) or {"op": "admission"})
+    dlg = win._build_preferences_dialog()
+    try:
+        pump(1)
+        assert win._admission_switch.get_active() is False
+        win._admission_switch.set_active(True)
+        pump(1)
+        assert calls == [True], "flipping the switch never reached the daemon"
+        assert "Only buddies" in win._admission_note.get_text()
+    finally:
+        dlg.destroy()
+
+
+def test_preferences_admission_switch_survives_an_old_daemon(gtk_app, monkeypatch):
+    """An older daemon has no such setting. The switch must say so and stay disabled
+    rather than showing a policy that nothing is enforcing."""
+    from aimless.daemon import DaemonError
+
+    win = gtk_app["win"]
+
+    def boom():
+        raise DaemonError("unknown field")
+
+    monkeypatch.setattr(win.session.client, "admission", boom)
+    dlg = win._build_preferences_dialog()
+    try:
+        pump(1)
+        assert not win._admission_switch.get_sensitive()
+        assert "Unavailable" in win._admission_note.get_text()
+    finally:
+        dlg.destroy()

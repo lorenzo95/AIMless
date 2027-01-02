@@ -1653,6 +1653,73 @@ class AimlessWindow(Gtk.Window):
         box.pack_start(prune_btn, False, False, 0)
 
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        # Admission is daemon state, not a local preference: it decides who may
+        # complete a handshake at all. So this switch reads the daemon and writes back
+        # to it, and stays disabled rather than guessing while that is in flight.
+        admit_sw = Gtk.Switch()
+        admit_sw.set_valign(Gtk.Align.CENTER)
+        admit_sw.set_sensitive(False)
+        admit_note = Gtk.Label(label="Reading the current setting…")
+        admit_note.set_xalign(0.0)
+        admit_note.set_line_wrap(True)
+        admit_note.get_style_context().add_class("muted")
+        loading = {"busy": True}
+
+        def describe(on):
+            if on:
+                return ("Only buddies you have added can connect. Someone you removed, "
+                        "or never added, cannot reach you at all - and will not appear "
+                        "as a request you could accept.")
+            return ("Anyone holding your address can send you a message, and you are "
+                    "asked before they become a buddy. Your address is a secret, so "
+                    "that is not the whole internet - but it is not nobody either.")
+
+        def read_done(on):
+            # Programmatic set_active would fire the toggle handler, so the flag keeps
+            # a read from being written straight back.
+            loading["busy"] = True
+            admit_sw.set_active(bool(on))
+            loading["busy"] = False
+            admit_sw.set_sensitive(True)
+            admit_note.set_text(describe(bool(on)))
+
+        def read_fail(_e):
+            admit_sw.set_sensitive(False)
+            admit_note.set_text("Unavailable - this daemon does not support the setting.")
+
+        def on_toggle(w, _p):
+            if loading["busy"]:
+                return
+            want = w.get_active()
+            w.set_sensitive(False)
+
+            def set_done(_r):
+                w.set_sensitive(True)
+                admit_note.set_text(describe(want))
+                self.activity.log("only added buddies may connect" if want
+                                  else "anyone with your address may message you")
+
+            def set_fail(e):
+                # Revert rather than leave a switch showing a policy the daemon does
+                # not have: an unreachable setting must not look like a set one.
+                loading["busy"] = True
+                w.set_active(not want)
+                loading["busy"] = False
+                w.set_sensitive(True)
+                admit_note.set_text(f"Could not change the setting: {e}")
+
+            run_async(lambda: self.session.client.set_admission(want),
+                      on_done=set_done, on_error=set_fail)
+
+        admit_sw.connect("notify::active", on_toggle)
+        self._admission_switch = admit_sw
+        self._admission_note = admit_note
+        row("Only people I add may message me", admit_sw)
+        box.pack_start(admit_note, False, False, 0)
+        run_async(lambda: self.session.client.admission(), on_done=read_done, on_error=read_fail)
+
+
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
         theme_combo = Gtk.ComboBoxText()
         for tid, label, _desc in THEME_ENTRIES:
             theme_combo.append(tid, label)

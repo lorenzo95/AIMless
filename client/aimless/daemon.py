@@ -25,6 +25,8 @@ RESPONSE_MAP = {
     "setrelay": "relay",
     "sendfile": "queued",
     "watch": "watching",
+    "setadmission": "admission",
+
     "approve": "approved",
 
     "setstatus": "statusset",
@@ -396,6 +398,22 @@ class Client:
         only asks about threads it already has, and unseen mail is never fetched.
         """
         return self.daemon.request("status", timeout=5).get("streams") or []
+
+    def admission(self) -> bool:
+        """True when the daemon is in allowlist-only mode: only peers we have added
+        may complete a handshake at all.
+
+        This is daemon state, not a local preference, because it decides who can reach
+        us rather than what we show. The default is False - anyone holding our address
+        may deliver a message, and the contact request is what asks about it.
+        """
+        return bool(self.daemon.request("status", timeout=5).get("allowlist_only"))
+
+    def set_admission(self, allowlist_only: bool) -> dict:
+        """Switch admission policy. Returns the daemon's view of the new state, which
+        is what the caller should trust rather than the value it asked for."""
+        return self.daemon.request("setadmission", allowlist_only=bool(allowlist_only))
+
 
 
     def send(self, buddy_client_hex: str, buddy_node_hex: str, text: str, ts: int) -> dict:

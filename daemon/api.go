@@ -75,6 +75,13 @@ type apiMessage struct {
 	Streams []string `json:"streams,omitempty"`
 
 	RestartRequired bool `json:"restart_required,omitempty"`
+	// AllowlistOnly is the admission policy: true narrows admission to the peers the
+	// contacts layer lists, false (the default) admits anyone who completes a tailcat
+	// handshake except the blocked ones. It is a pointer so the three places it appears
+	// stay distinguishable on the wire: a setadmission request without it is a malformed
+	// request rather than an unintended switch to the open policy, and a status reply
+	// always carries the current value, including when that value is false.
+	AllowlistOnly *bool `json:"allowlist_only,omitempty"`
 }
 
 // apiConn is one client connection.
@@ -183,22 +190,27 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.replyReq(conn, req, apiMessage{Op: "whoami", Address: s.node.Address(), Key: hex.EncodeToString(s.node.Pub()), Pid: os.Getpid()})
 	case "status":
 		region, regions := s.node.Regions()
+		// The admission policy is reported even when it is off: a client rendering the
+		// option needs to show the current choice, and an absent field would leave it
+		// guessing between "off" and "daemon too old to say".
+		allowlist := s.mail.AllowlistOnly()
 		s.replyReq(conn, req, apiMessage{
-			Op:           "status",
-			Address:      s.node.Address(),
-			Key:          hex.EncodeToString(s.node.Pub()),
-			Peers:        s.node.PeerStatuses(),
-			PeerList:     s.node.ConfiguredPeers(),
-			DefaultPeers: s.node.DefaultPeers(),
-			MTU:          s.node.MTU(),
-			Build:        buildVersion,
-			Transport:    transportName,
-			Relay:        s.node.RelayConfig(),
-			Region:       region,
-			Regions:      regions,
-			Paths:        s.node.PeerPaths(),
-			Refused:      s.node.RefusedPeers(),
-			Streams:      s.mail.StreamPeers(),
+			Op:            "status",
+			Address:       s.node.Address(),
+			Key:           hex.EncodeToString(s.node.Pub()),
+			Peers:         s.node.PeerStatuses(),
+			PeerList:      s.node.ConfiguredPeers(),
+			DefaultPeers:  s.node.DefaultPeers(),
+			MTU:           s.node.MTU(),
+			Build:         buildVersion,
+			Transport:     transportName,
+			Relay:         s.node.RelayConfig(),
+			Region:        region,
+			Regions:       regions,
+			Paths:         s.node.PeerPaths(),
+			Refused:       s.node.RefusedPeers(),
+			Streams:       s.mail.StreamPeers(),
+			AllowlistOnly: &allowlist,
 		})
 	case "send":
 		s.handleSend(conn, req)
@@ -234,6 +246,8 @@ func (s *APIServer) dispatch(conn *apiConn, req apiMessage) {
 		s.handleSetPeers(conn, req)
 	case "setrelay":
 		s.handleSetRelay(conn, req)
+	case "setadmission":
+		s.handleSetAdmission(conn, req)
 	case "blocklist":
 		s.replyReq(conn, req, apiMessage{Op: "blocklist", Blocked: s.mail.Blocked()})
 	case "":
@@ -707,4 +721,26 @@ func (s *APIServer) handleSetRelay(conn *apiConn, req apiMessage) {
 		Relay:           req.Relay,
 		RestartRequired: true,
 	})
+}
+
+// handleSetAdmission changes the admission policy, which is the one privacy switch the
+// transport obeys: true narrows admission to exactly the peers the contacts layer lists,
+// false (the default) admits anyone who completes a tailcat handshake and refuses only the
+// blocked ones. Unlike setrelay this takes effect immediately - the tunnels the new policy
+// no longer stands behind are dropped as part of setting it - so the reply carries the value
+// now in force rather than the one asked for, and a client that lost the reply can read the
+// same field back from status.
+func (s *APIServer) handleSetAdmission(conn *apiConn, req apiMessage) {
+	// The field is mandatory: answering a request that did not say what it wanted with the
+	// default would silently switch a node from strict back to open.
+	if req.AllowlistOnly == nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "setadmission requires allowlist_only"})
+		return
+	}
+	if err := s.mail.SetAllowlistOnly(*req.AllowlistOnly); err != nil {
+		s.replyReq(conn, req, apiMessage{Op: "error", Error: "setadmission failed: " + err.Error()})
+		return
+	}
+	on := s.mail.AllowlistOnly()
+	s.replyReq(conn, req, apiMessage{Op: "admission", AllowlistOnly: &on})
 }

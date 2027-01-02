@@ -70,6 +70,32 @@ Client with the same persistent key**. Dials use a short timeout (offline peers
 block to the deadline — DERP is a live relay, not a mailbox); the mail retry loop
 provides the backoff cadence and durable queueing.
 
+## Who can connect
+
+Two policies, switched in **Preferences → “Only people I add may message me”** (the
+daemon op is `setadmission`, persisted as `allowlist_only` in the daemon’s
+`config.json`, and reported by `status`):
+
+- **Open (default).** Any peer that completes a handshake may deliver a message, and
+  the app asks before they become a buddy. Completing a handshake needs the address,
+  which carries the pre-shared key — upstream calls `ServerPublic` “the unguessable
+  part of the server’s tailcat address” and says to treat the whole address as a
+  secret. So “open” means *anyone holding your address*, not anyone on the internet.
+  Blocked peers are refused.
+- **Allowlist only.** Only peers you added may connect; everyone else is refused at
+  the handshake. Stricter, and it costs the request prompt: a peer who cannot
+  handshake can never deliver a message, and the prompt lives downstream of one. So
+  someone you removed cannot ask to come back — you have to add them yourself.
+
+Removing a buddy **resets** the relationship rather than ending it: their address,
+admission and journal go, so under the open policy they are a stranger again and
+their next message asks. **Block** is the permanent verb, and the only one that shows
+up somewhere you can undo it from. **Deny** drops the tunnel and nothing else, so the
+next message asks again — “not now”, not “never”.
+
+Switching policy at runtime tears down the tunnels of whoever the new policy excludes;
+it does not merely stop accepting new ones.
+
 ## Switching transports (model A)
 
 There is **no runtime toggle and no dual-homing**: you run one transport at a

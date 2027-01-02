@@ -59,15 +59,34 @@ func tcMail(t *testing.T, dir string, reg *tailcfg.DERPRegion) (*TailcatNode, *M
 }
 
 // tcLink wires two nodes at the transport level only: dial addresses plus the
-// admission that Mail would have published. Admitting is no longer implied by
-// knowing an address, so a harness that wants a working tunnel has to say so.
+// admission that Mail would have published. It pins the allowlist policy explicitly
+// and admits exactly the one peer named, which is what the harness always wanted;
+// it can no longer get that for free, since strict admission is now opt-in and the
+// default (open) would admit any key, including the strangers the tests below are
+// about. Admitting is still not implied by knowing an address.
 // Tests that exercise blocking use tcBuddy, which persists the policy the way
 // production does.
 func tcLink(a, b *TailcatNode) {
 	a.AddPeerAddr(b.Pub(), b.Address())
 	b.AddPeerAddr(a.Pub(), a.Address())
-	a.SetAdmittedPeers([]PeerID{b.Pub()})
-	b.SetAdmittedPeers([]PeerID{a.Pub()})
+	a.SetAdmissionPolicy(true, []PeerID{b.Pub()}, nil)
+	b.SetAdmissionPolicy(true, []PeerID{a.Pub()}, nil)
+}
+
+// tcAllowlist switches a Mail (and the transport it publishes to) to the opt-in
+// allowlist policy. The suite was written when strict admission was the only
+// behaviour there was, so every test that asserts a peer is shut out - a stranger
+// refused, an approval needed, a revoke visible at the handshake - has to ask for
+// the policy it is describing. It goes through Mail rather than the transport so the
+// persisted config and the published lists are what production's are, and it runs
+// before the peers are linked so the whole test lives under that policy.
+func tcAllowlist(t *testing.T, mails ...*Mail) {
+	t.Helper()
+	for _, m := range mails {
+		if err := m.SetAllowlistOnly(true); err != nil {
+			t.Fatalf("SetAllowlistOnly: %v", err)
+		}
+	}
 }
 
 // tcBuddy links two nodes the way the invite path does: the dial address is
@@ -273,13 +292,15 @@ func TestTailcatReconnectHealsWithoutTheWatchdog(t *testing.T) {
 		time.Since(start).Round(10*time.Millisecond), tailcatSilenceTimeout)
 }
 
-// TestTailcatAdmissionRefusesStrangers guards the v0.8 admission-hook migration.
-// tailcat v0.8 replaced Server.AddAllowedClient with the Server.AllowClient hook,
-// and the two ways to get that wrong are silent and opposite: a nil hook admits
-// every caller, while an empty KeySet admits none. Before any buddy is added
-// AIMless must refuse everyone, so the hook has to be wired to the KeySet instead
-// of left nil. Publishing the admitted set must then admit exactly that key, and
-// revoking it must refuse that key again.
+// TestTailcatAdmissionRefusesStrangers guards the v0.8 admission-hook migration under the
+// opt-in allowlist policy. tailcat v0.8 replaced Server.AddAllowedClient with the
+// Server.AllowClient hook, and the two ways to get that wrong are silent and opposite: a nil
+// hook admits every caller, while an empty KeySet admits none. Under the allowlist policy a
+// stranger must be refused before anybody is added, so the hook has to be wired to the sets
+// instead of left nil - and since strict admission is no longer the only behaviour there is,
+// the test publishes that policy first. What the default does instead is
+// TestTailcatOpenPolicyAdmitsUnaddedPeers. Publishing the admitted set must then admit exactly
+// that key, and revoking it must refuse that key again.
 func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 	reg := tcRegion(t)
 	node, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
@@ -288,12 +309,14 @@ func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 	}
 	t.Cleanup(node.Stop)
 
+	// The policy is now a choice, so the test makes it: allowlist mode, nobody on the list.
+	node.SetAdmissionPolicy(true, nil, nil)
 	if node.server.AllowClient == nil {
 		t.Fatal("AllowClient is nil, so every stranger would be admitted")
 	}
 	stranger := key.NewNode().Public()
 	if node.server.AllowClient(stranger) {
-		t.Fatal("the empty KeySet admitted a stranger")
+		t.Fatal("the empty allow list admitted a stranger")
 	}
 
 	buddy, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
@@ -315,9 +338,9 @@ func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 	}
 
 	// Publishing the policy then admits exactly that key.
-	node.SetAdmittedPeers([]PeerID{buddy.Pub()})
+	node.SetAdmissionPolicy(true, []PeerID{buddy.Pub()}, nil)
 	if !node.server.AllowClient(buddyKey) {
-		t.Fatal("SetAdmittedPeers did not admit the buddy's key")
+		t.Fatal("the allow list did not admit the buddy's key")
 	}
 	if node.server.AllowClient(stranger) {
 		t.Fatal("admitting one buddy also admitted strangers")
@@ -325,7 +348,7 @@ func TestTailcatAdmissionRefusesStrangers(t *testing.T) {
 
 	// And dropping the peer from the set refuses it again - the half that blocking
 	// depends on, which v0.7 could not express at all.
-	node.SetAdmittedPeers(nil)
+	node.SetAdmissionPolicy(true, nil, nil)
 	if node.server.AllowClient(buddyKey) {
 		t.Fatal("removing the peer from the admitted set did not revoke it")
 	}
@@ -534,11 +557,16 @@ func TestTailcatUnlinkedPeerCannotDeliver(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// B is the node under test and it has to be the strict kind: under the open default A
+	// would simply be admitted for holding B's address, so the refusal this test is about
+	// would never happen. A is included because that is how the pair was linked before the
+	// policy became a choice.
+	tcAllowlist(t, mailA, mailB)
 
 	delivered := make(chan []byte, 16)
 	mailB.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { delivered <- p })
 
-	// A knows how to reach B, but B never added A, so B's empty KeySet must
+	// A knows how to reach B, but B never added A, so B's empty allow list must
 	// refuse the meow and the payload must never reach B's Mail.
 	nodeA.AddPeerAddr(nodeB.Pub(), nodeB.Address())
 	if _, err := mailA.SendMsg(nodeB.Pub(), []byte("unsolicited")); err != nil {
@@ -1123,6 +1151,9 @@ func TestTailcatForgetRevokesAdmission(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// Revoking admission at the handshake is the allowlist policy; the open one admits
+	// this peer for holding our address whatever the contacts file says.
+	tcAllowlist(t, mailA)
 	tcBuddy(t, nodeA, mailA, nodeB, mailB)
 
 	delivered := make(chan []byte, 8)
@@ -1166,6 +1197,9 @@ func TestTailcatForgetIsNotBlock(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// The distinction is only visible under the allowlist policy: on the open one a
+	// forgotten peer is admitted either way, so nothing would tell forget from block.
+	tcAllowlist(t, mailA)
 	tcBuddy(t, nodeA, mailA, nodeB, mailB)
 
 	if err := mailA.Forget(nodeB.Pub()); err != nil {
@@ -1267,6 +1301,9 @@ func TestTailcatRemovePurgesEverything(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// Removal has to show up at the handshake too, which is allowlist behaviour; the
+	// open policy would keep admitting a peer whose record we just erased.
+	tcAllowlist(t, mailA)
 	tcBuddy(t, nodeA, mailA, nodeB, mailB)
 	// A Presence whose loop never runs: the question is only whether removing a
 	// buddy takes their entry with it, not whether the probe loop reaches them.
@@ -1415,6 +1452,9 @@ func TestTailcatForgetKeepsHistory(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// Forgetting has to show up at the handshake, and only the allowlist policy refuses a
+	// peer that is simply no longer listed.
+	tcAllowlist(t, mailA)
 	tcBuddy(t, nodeA, mailA, nodeB, mailB)
 
 	delivered := make(chan []byte, 8)
@@ -1530,6 +1570,9 @@ func TestTailcatRefusedHandshakesAreRecorded(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// A refusal only exists as a concept under the allowlist policy: on the open default
+	// this one-sided peer would simply be admitted and there would be nothing to record.
+	tcAllowlist(t, mailA)
 	bHex := hex.EncodeToString(nodeB.Pub())
 	bKey, err := nodePublicFromPeerID(nodeB.Pub())
 	if err != nil {
@@ -1566,7 +1609,7 @@ func TestTailcatRefusedHandshakesAreRecorded(t *testing.T) {
 
 	// Admitting them settles the question the refusal was asking, so the entry leaves the
 	// list: a client still offering to approve a peer that already connects is lying.
-	nodeA.SetAdmittedPeers([]PeerID{nodeB.Pub()})
+	nodeA.SetAdmissionPolicy(true, []PeerID{nodeB.Pub()}, nil)
 	if tcRefusedHas(nodeA, bHex) {
 		t.Fatal("an admitted peer is still listed as refused")
 	}
@@ -1584,6 +1627,10 @@ func TestTailcatApproveAdmitsWithoutAnAddress(t *testing.T) {
 	dirA := t.TempDir()
 	nodeA, mailA := tcMail(t, dirA, reg)
 	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	// The whole test is about a peer that has to be refused first and admitted by an
+	// approval after, which is the allowlist policy's behaviour. Under the open default
+	// there would be nothing to approve.
+	tcAllowlist(t, mailA)
 	bHex := hex.EncodeToString(nodeB.Pub())
 	bKey, err := nodePublicFromPeerID(nodeB.Pub())
 	if err != nil {
@@ -1631,6 +1678,10 @@ func TestTailcatApproveDoesNotOverrideBlock(t *testing.T) {
 	dirA := t.TempDir()
 	nodeA, mailA := tcMail(t, dirA, reg)
 	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	// Approval and blocking are decisions about who may knock. On the open policy this
+	// peer is admitted for holding our address, and every assertion below about being
+	// shut out would be vacuous - so the test asks for the allowlist policy it describes.
+	tcAllowlist(t, mailA)
 	bHex := hex.EncodeToString(nodeB.Pub())
 	bKey, err := nodePublicFromPeerID(nodeB.Pub())
 	if err != nil {
@@ -1829,6 +1880,9 @@ func TestTailcatDropTunnelIsNotForget(t *testing.T) {
 	reg := tcRegion(t)
 	nodeA, mailA := tcMail(t, t.TempDir(), reg)
 	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+	// The forget half of this test has to refuse a handshake, and only the allowlist
+	// policy does that to a peer that is simply no longer listed.
+	tcAllowlist(t, mailA)
 	tcBuddy(t, nodeA, mailA, nodeB, mailB)
 
 	bHex := hex.EncodeToString(nodeB.Pub())
@@ -1949,4 +2003,489 @@ func TestTailcatDropTunnelUnknownPeerIsHarmless(t *testing.T) {
 		t.Fatalf("SendMsg after the harmless drop: %v", err)
 	}
 	tcWaitPayload(t, delivered, "still here", 30*time.Second)
+}
+
+// --- the admission policy: open by default, allowlist on request ---
+//
+// Strict admission used to be the only behaviour there was, which made the contact-request
+// popup unreachable for anyone the user had not added first: the popup lives downstream of a
+// delivered message, and the message was refused at the handshake. It is now a policy the user
+// opts into. These tests pin both policies and, because a switch is a thing that happens to
+// live tunnels, what switching does.
+
+// tcSeedPeer builds a distinct 32-byte peer id from a small seed. On this transport a peer id
+// IS the node key's raw bytes, so a test can name a peer - and ask the admission hook about it
+// - without booting a node to hold the key.
+func tcSeedPeer(seed byte) PeerID {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i) ^ seed
+	}
+	return PeerID(raw)
+}
+
+// tcStranger is a node key that was never added and never blocked, in both forms the transport
+// uses: the peer id and the key the hook is asked about.
+func tcStranger() (PeerID, key.NodePublic) {
+	np := key.NewNode().Public()
+	raw := np.Raw32()
+	return PeerID(raw[:]), np
+}
+
+func tcPeerHex(id PeerID) string { return hex.EncodeToString(id) }
+
+// tcAdmittedHas and tcDeniedHas read back the two mirrors, because under the open policy
+// "on the allow list" and "admitted" are different claims for the first time.
+func tcAdmittedHas(n *TailcatNode, peerHex string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, ok := n.admitted[peerHex]
+	return ok
+}
+
+func tcDeniedHas(n *TailcatNode, peerHex string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, ok := n.deniedMirror[peerHex]
+	return ok
+}
+
+// TestTailcatOpenPolicyAdmitsUnaddedPeers is the default, and the reason the policy exists: a
+// peer that completes a handshake holds our address - the address carries the pre-shared key,
+// which is upstream's unguessable part - so it gets through without ever having been added, and
+// its message can reach the prompt that is the real consent gate. The block list is then the
+// only thing that refuses anybody, and a peer the policy admits must never be reported as
+// refused.
+func TestTailcatOpenPolicyAdmitsUnaddedPeers(t *testing.T) {
+	reg := tcRegion(t)
+	node, err := newTailcatNode(t.TempDir(), reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("newTailcatNode: %v", err)
+	}
+	t.Cleanup(node.Stop)
+
+	// The hook has to stay installed under the open policy too: a nil AllowClient admits
+	// everybody, which would sail a blocked peer straight through.
+	if node.server.AllowClient == nil {
+		t.Fatal("AllowClient is nil, so the deny list could not be enforced either")
+	}
+	// Nothing was ever published, so what follows is the compiled-in default and not a
+	// policy this test asked for.
+	stranger, strangerKey := tcStranger()
+	if !node.server.AllowClient(strangerKey) {
+		t.Fatal("the default policy refused a peer that was never added and never blocked")
+	}
+	// Admitted without being listed: the open policy does not need the allow list to let
+	// this peer in, which is the whole difference between the two modes.
+	if tcAdmittedHas(node, tcPeerHex(stranger)) {
+		t.Fatal("the open policy put a peer it had never added on the allow list")
+	}
+	if got := node.RefusedPeers(); len(got) != 0 {
+		t.Fatalf("a peer the open policy admitted was recorded as refused: %+v", got)
+	}
+
+	// Blocking refuses exactly that peer and nobody else.
+	blocked, blockedKey := tcStranger()
+	node.SetAdmissionPolicy(false, nil, []PeerID{blocked})
+	if node.server.AllowClient(blockedKey) {
+		t.Fatal("the deny list did not refuse a blocked peer under the open policy")
+	}
+	if !node.server.AllowClient(strangerKey) {
+		t.Fatal("denying one peer denied everyone, which is the allowlist policy")
+	}
+	if got := node.RefusedPeers(); len(got) != 1 || got[0].Node != tcPeerHex(blocked) {
+		t.Fatalf("refused = %+v, want exactly the blocked peer", got)
+	}
+
+	// Clearing the block restores them with nothing re-added: no address, no approval, no
+	// fresh invite. And the refusal it caused is a record of a question now answered.
+	node.SetAdmissionPolicy(false, nil, nil)
+	if !node.server.AllowClient(blockedKey) {
+		t.Fatal("clearing the deny list did not restore a peer the open policy admits")
+	}
+	if got := node.RefusedPeers(); len(got) != 0 {
+		t.Fatalf("refusals of peers the policy now admits were left on the list: %+v", got)
+	}
+
+	// The allow list stays inert while the open policy is in force: publishing one must not
+	// narrow anything, or the two modes would not be separable at all.
+	node.SetAdmissionPolicy(false, []PeerID{blocked}, nil)
+	if !node.server.AllowClient(strangerKey) {
+		t.Fatal("publishing an allow list narrowed the open policy")
+	}
+}
+
+// TestTailcatOpenPolicyBlockDropsAnUnaddedPeer is the open policy on a real tunnel: a peer we
+// never added connects (which is the whole point of the default), and blocking it still takes
+// the tunnel down at once rather than at the next restart - with unblocking putting it back
+// without an invite being exchanged in either direction.
+func TestTailcatOpenPolicyBlockDropsAnUnaddedPeer(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg)
+
+	// B added A. A has never heard of B, and nobody chose a policy, so the default is in
+	// force - pinned here, because the test is about what the default does.
+	if mailA.AllowlistOnly() {
+		t.Fatal("the default policy is allowlist-only, so a peer we never added could never reach the prompt")
+	}
+	if err := mailB.RememberAddr(nodeA.Pub(), nodeA.Address()); err != nil {
+		t.Fatalf("RememberAddr B: %v", err)
+	}
+	bHex := tcPeerHex(nodeB.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if tcAdmittedHas(nodeA, bHex) {
+		t.Fatal("an unadded peer was on the allow list before anyone added it")
+	}
+
+	aDelivered := make(chan []byte, 8)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { aDelivered <- p })
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("knock")); err != nil {
+		t.Fatalf("SendMsg: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "knock", 30*time.Second)
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("the unadded peer had no tunnel up, so blocking it below would prove nothing")
+	}
+
+	if err := mailA.Block(nodeB.Pub()); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+	if !tcDeniedHas(nodeA, bHex) {
+		t.Fatal("blocking under the open policy did not push the peer onto the deny list")
+	}
+	if nodeA.server.AllowClient(bKey) {
+		t.Fatal("block left an unadded peer admitted to dial us")
+	}
+	if tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("block kept the live tunnel of an unadded peer open")
+	}
+	// It cannot put the tunnel back by redialling: the handshake itself is refused, and that
+	// is the only reason the refused list still means anything here.
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("after")); err != nil {
+		t.Logf("B's send returned an error, which is also an answer: %v", err)
+	}
+	tcWaitRefused(t, nodeA, bHex, 20*time.Second)
+
+	// Unblocking is the whole restore: A holds no address for B and needs none to let it back
+	// in, which is precisely what made removing a buddy indistinguishable from blocking it.
+	if err := mailA.Unblock(nodeB.Pub()); err != nil {
+		t.Fatalf("Unblock: %v", err)
+	}
+	if tcDeniedHas(nodeA, bHex) {
+		t.Fatal("unblock left the peer on the transport's deny list")
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("unblock did not restore an unadded peer's admission")
+	}
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("again")); err != nil {
+		t.Fatalf("SendMsg after unblock: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "again", 30*time.Second)
+	if nodeA.addrFor(bHex) != "" {
+		t.Fatal("A invented a dial address for a peer it never added")
+	}
+}
+
+// TestTailcatAdmissionSwitchTearsDownByEffectivePolicy pins which sessions a policy switch
+// takes with it. It cannot be expressed as "who left the allow list", because under the open
+// policy a peer is admitted without ever being listed: the transport has to ask the effective
+// policy, for every peer it holds state or a session for. No relay is involved - the question is
+// what the transport drops, and a pair of net.Pipes answers it without a timing budget.
+func TestTailcatAdmissionSwitchTearsDownByEffectivePolicy(t *testing.T) {
+	n := tcWatchNode() // no server: the teardown path must survive having no session to drop
+	listed := tcSeedPeer(1)
+	unlisted := tcSeedPeer(2)
+	lk, err := nodePublicFromPeerID(listed)
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID listed: %v", err)
+	}
+	uk, err := nodePublicFromPeerID(unlisted)
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID unlisted: %v", err)
+	}
+	listedHex, unlistedHex := tcPeerHex(listed), tcPeerHex(unlisted)
+
+	connListed, _ := net.Pipe()
+	connUnlisted, _ := net.Pipe()
+	defer connListed.Close()
+	defer connUnlisted.Close()
+
+	// The open policy with one peer on the allow list and one merely connected - the state a
+	// node running the default is actually in.
+	n.SetAdmissionPolicy(false, []PeerID{listed}, nil)
+	n.mu.Lock()
+	n.conns[listedHex] = connListed
+	n.conns[unlistedHex] = connUnlisted
+	n.mu.Unlock()
+	if !n.allowClient(lk) || !n.allowClient(uk) {
+		t.Fatalf("the open policy refused one of the two peers (listed=%v unlisted=%v)", n.allowClient(lk), n.allowClient(uk))
+	}
+
+	// Turning allowlist mode on drops the peer it excludes and nothing else.
+	n.SetAdmissionPolicy(true, []PeerID{listed}, nil)
+	if n.allowClient(uk) {
+		t.Fatal("allowlist mode still admitted a peer that is not on the list")
+	}
+	if tcTunnelUp(t, n, unlistedHex) {
+		t.Fatal("switching to allowlist mode left the excluded peer's tunnel up")
+	}
+	if !n.allowClient(lk) {
+		t.Fatal("switching policies revoked a peer the new policy admits")
+	}
+	if !tcTunnelUp(t, n, listedHex) {
+		t.Fatal("switching policies dropped a tunnel the new policy still stands behind")
+	}
+
+	// Turning it back off admits the excluded peer again, and dropping nobody is the point:
+	// the listed peer's session survives the round trip.
+	n.SetAdmissionPolicy(false, []PeerID{listed}, nil)
+	if !n.allowClient(uk) {
+		t.Fatal("switching back to the open policy did not readmit the peer it admits")
+	}
+	if !tcTunnelUp(t, n, listedHex) {
+		t.Fatal("the round trip dropped a peer that was never excluded by either policy")
+	}
+
+	// In open mode the deny list is the only thing that can drop a session, and it drops just
+	// that peer.
+	connUnlisted2, _ := net.Pipe()
+	defer connUnlisted2.Close()
+	n.mu.Lock()
+	n.conns[unlistedHex] = connUnlisted2
+	n.mu.Unlock()
+	n.SetAdmissionPolicy(false, nil, []PeerID{unlisted})
+	if n.allowClient(uk) {
+		t.Fatal("the open policy admitted a peer on the deny list")
+	}
+	if tcTunnelUp(t, n, unlistedHex) {
+		t.Fatal("blocking a connected peer under the open policy left its tunnel up")
+	}
+	if !tcTunnelUp(t, n, listedHex) {
+		t.Fatal("denying one peer dropped the session of a peer nobody denied")
+	}
+	// The record of that refusal goes when the denial does.
+	if !tcRefusedHas(n, unlistedHex) {
+		t.Fatal("a peer refused at the handshake was not recorded as refused")
+	}
+	n.SetAdmissionPolicy(false, nil, nil)
+	if tcRefusedHas(n, unlistedHex) {
+		t.Fatal("an admitted peer was still listed as refused")
+	}
+	if !tcTunnelUp(t, n, listedHex) {
+		t.Fatal("clearing the deny list dropped sessions it never named")
+	}
+}
+
+// TestTailcatAdmissionSwitchAtRuntimeDropsWhoItExcludes is the same switch on live tunnels: a
+// peer we never added is connected because the default let it in, a buddy we did add is
+// connected too, and narrowing the policy has to take the first one's tunnel down while the
+// second keeps talking. Widening it again lets the first one back in with nothing re-exchanged.
+func TestTailcatAdmissionSwitchAtRuntimeDropsWhoItExcludes(t *testing.T) {
+	reg := tcRegion(t)
+	nodeA, mailA := tcMail(t, t.TempDir(), reg)
+	nodeB, mailB := tcMail(t, t.TempDir(), reg) // added buddy of A
+	nodeC, mailC := tcMail(t, t.TempDir(), reg) // never added by A
+
+	// A adds B only. C has A's address, which is all the open policy needs.
+	if err := mailA.RememberAddr(nodeB.Pub(), nodeB.Address()); err != nil {
+		t.Fatalf("RememberAddr A: %v", err)
+	}
+	if err := mailB.RememberAddr(nodeA.Pub(), nodeA.Address()); err != nil {
+		t.Fatalf("RememberAddr B: %v", err)
+	}
+	if err := mailC.RememberAddr(nodeA.Pub(), nodeA.Address()); err != nil {
+		t.Fatalf("RememberAddr C: %v", err)
+	}
+	if mailA.AllowlistOnly() {
+		t.Fatal("expected the open default to be in force before the switch")
+	}
+
+	aDelivered := make(chan []byte, 16)
+	mailA.SetOnDeliver(func(from PeerID, seq uint64, ts int64, p []byte) { aDelivered <- p })
+	bHex, cHex := tcPeerHex(nodeB.Pub()), tcPeerHex(nodeC.Pub())
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	cKey, err := nodePublicFromPeerID(nodeC.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("buddy")); err != nil {
+		t.Fatalf("SendMsg B: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "buddy", 30*time.Second)
+	if _, err := mailC.SendMsg(nodeA.Pub(), []byte("stranger")); err != nil {
+		t.Fatalf("SendMsg C: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "stranger", 30*time.Second)
+	if !tcTunnelUp(t, nodeA, bHex) || !tcTunnelUp(t, nodeA, cHex) {
+		t.Fatalf("both peers had delivered, but A holds tunnels %v/%v", tcTunnelUp(t, nodeA, bHex), tcTunnelUp(t, nodeA, cHex))
+	}
+
+	// Narrow the policy. The buddy stays; the peer that was only ever let in by the default
+	// goes, at the handshake and not merely in the mail layer.
+	if err := mailA.SetAllowlistOnly(true); err != nil {
+		t.Fatalf("SetAllowlistOnly(true): %v", err)
+	}
+	if !mailA.AllowlistOnly() {
+		t.Fatal("the policy did not take")
+	}
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("allowlist mode revoked the peer that is on the list")
+	}
+	if nodeA.server.AllowClient(cKey) {
+		t.Fatal("allowlist mode still admitted the peer it does not list")
+	}
+	if tcTunnelUp(t, nodeA, cHex) {
+		t.Fatal("switching to allowlist mode left the excluded peer's tunnel up")
+	}
+	if !tcTunnelUp(t, nodeA, bHex) {
+		t.Fatal("switching to allowlist mode dropped the buddy's tunnel too")
+	}
+	// The buddy keeps talking on the session it already had.
+	if _, err := mailB.SendMsg(nodeA.Pub(), []byte("still here")); err != nil {
+		t.Fatalf("SendMsg B after the switch: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "still here", 30*time.Second)
+
+	// Widen it again: the excluded peer is admitted on its key alone and its next message
+	// lands, with no invite exchanged and nothing added to the contacts file.
+	if err := mailA.SetAllowlistOnly(false); err != nil {
+		t.Fatalf("SetAllowlistOnly(false): %v", err)
+	}
+	if !nodeA.server.AllowClient(cKey) {
+		t.Fatal("switching back to the open policy did not readmit the unadded peer")
+	}
+	if _, err := mailC.SendMsg(nodeA.Pub(), []byte("back in")); err != nil {
+		t.Fatalf("SendMsg C after the switch back: %v", err)
+	}
+	tcWaitPayload(t, aDelivered, "back in", 30*time.Second)
+}
+
+// TestTailcatAdmissionPolicySurvivesARestart pins the persisted half. The choice is written to
+// the daemon's config.json and read back both by the transport, which has to know the policy
+// before the first handshake after a restart, and by the contacts layer, which publishes it.
+func TestTailcatAdmissionPolicySurvivesARestart(t *testing.T) {
+	reg := tcRegion(t)
+	dir := t.TempDir()
+	nodeA, mailA := tcMail(t, dir, reg)
+	nodeB, _ := tcMail(t, t.TempDir(), reg)
+	bKey, err := nodePublicFromPeerID(nodeB.Pub())
+	if err != nil {
+		t.Fatalf("nodePublicFromPeerID: %v", err)
+	}
+
+	if !nodeA.server.AllowClient(bKey) {
+		t.Fatal("a fresh node refused a peer under the default policy")
+	}
+	if err := mailA.SetAllowlistOnly(true); err != nil {
+		t.Fatalf("SetAllowlistOnly: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	// The exact key, in the file the relay choice already lives in: json.MarshalIndent
+	// puts a space after the colon, and the field name is the on-disk contract.
+	if !strings.Contains(string(raw), `"allowlist_only": true`) {
+		t.Fatalf("the policy was not persisted where the relay config lives: %s", raw)
+	}
+
+	// Same datadir, fresh node and mail: exactly what a daemon restart does.
+	mailA.Close()
+	nodeA.Stop()
+	reborn, err := newTailcatNode(dir, reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("newTailcatNode after restart: %v", err)
+	}
+	rmail, err := NewMail(dir, 50, 1<<20, 250*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewMail after restart: %v", err)
+	}
+	reborn.SetHandlers(rmail.HandlePacket, rmail.PathUp)
+	rmail.Attach(reborn)
+	t.Cleanup(func() { rmail.Close(); reborn.Stop() })
+
+	if !rmail.AllowlistOnly() {
+		t.Fatal("the mail layer forgot the policy across a restart")
+	}
+	if !loadAllowlistOnly(dir) {
+		t.Fatal("loadAllowlistOnly does not read back what was saved")
+	}
+	// The transport loaded it itself, before any publish from Mail: the window between the
+	// node starting and Attach running is exactly where a peer can knock first.
+	if reborn.server.AllowClient(bKey) {
+		t.Fatal("a restart came back on the open policy after the user chose allowlist")
+	}
+	// And switching back to the default is just as durable.
+	if err := rmail.SetAllowlistOnly(false); err != nil {
+		t.Fatalf("SetAllowlistOnly(false): %v", err)
+	}
+	if !reborn.server.AllowClient(bKey) {
+		t.Fatal("returning to the open policy did not readmit the peer")
+	}
+}
+
+// TestTailcatAdmissionPolicyDefaultsToOpenOnAnOldConfig is the upgrade case: an install whose
+// config.json predates the field must come back on the policy it always had - the open one,
+// which is what 9.27 did not have and every existing install expects now - and reading the new
+// field must not disturb the relay block stored in the same file.
+func TestTailcatAdmissionPolicyDefaultsToOpenOnAnOldConfig(t *testing.T) {
+	reg := tcRegion(t)
+	dir := t.TempDir()
+	old := []byte(`{"peers":[],"listen":["tcp://0.0.0.0:0"],"relay":{"hostname":"derp.example.com"}}` + "\n")
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), old, 0o600); err != nil {
+		t.Fatalf("write an old config.json: %v", err)
+	}
+	if loadAllowlistOnly(dir) {
+		t.Fatal("a config file with no allowlist_only key read back as allowlist-only")
+	}
+
+	node, err := newTailcatNode(dir, reg, &aimlessLogger{})
+	if err != nil {
+		t.Fatalf("newTailcatNode: %v", err)
+	}
+	t.Cleanup(node.Stop)
+	mail, err := NewMail(dir, 50, 1<<20, 250*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewMail: %v", err)
+	}
+	t.Cleanup(func() { mail.Close() })
+	node.SetHandlers(mail.HandlePacket, mail.PathUp)
+	mail.Attach(node)
+
+	if mail.AllowlistOnly() {
+		t.Fatal("a Mail built on an old config came up in allowlist mode")
+	}
+	strangerID, strangerKey := tcStranger()
+	if !node.server.AllowClient(strangerKey) {
+		t.Fatal("an upgraded install refused a peer that holds our address")
+	}
+	// Admitted, and admitted without being listed anywhere: the old install's contacts
+	// file has no entry for it and the new default does not need one.
+	if tcAdmittedHas(node, tcPeerHex(strangerID)) {
+		t.Fatal("an upgraded install put a peer it had never added on the allow list")
+	}
+	// The relay block survived the shared file: the policy writer must not lose it.
+	if node.RelayConfig().Hostname != "derp.example.com" {
+		t.Fatalf("the relay was lost from config.json: %+v", node.RelayConfig())
+	}
+	// And a switch still round-trips through that file.
+	if err := mail.SetAllowlistOnly(true); err != nil {
+		t.Fatalf("SetAllowlistOnly: %v", err)
+	}
+	if node.RelayConfig().Hostname != "derp.example.com" {
+		t.Fatalf("saving the policy clobbered the relay: %+v", node.RelayConfig())
+	}
+	if loadRelayConfig(dir).Hostname != "derp.example.com" {
+		t.Fatal("saving the policy clobbered the persisted relay")
+	}
+	if node.server.AllowClient(strangerKey) {
+		t.Fatal("the switch did not reach the transport")
+	}
 }

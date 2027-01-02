@@ -51,6 +51,10 @@ type Mail struct {
 	retryInterval time.Duration
 	boxes         map[string]*Mailbox
 	blocked       map[string]struct{}
+	// allowlistOnly mirrors the admission policy persisted in config.json, so publishing
+	// it never has to read a file. Its default is false: complete the handshake, get in,
+	// unless you are on the block list. Guarded by mu like the rest of the maps here.
+	allowlistOnly bool
 	probeSeq      uint64
 
 	// Shared with the node's read loop: the node is already running when
@@ -142,6 +146,10 @@ func NewMail(datadir string, inboxCapacity int, attachCap int64, retryInterval t
 		return nil, err
 	}
 	m.blocked = blocked
+	// The admission policy is read with the rest of the persisted state: it lives in
+	// config.json next to the relay choice, and a restart has to come back under the
+	// policy the user chose, not under the compiled-in default.
+	m.allowlistOnly = loadAllowlistOnly(datadir)
 	db, err := OpenDB(datadir)
 	if err != nil {
 		return nil, err
@@ -515,11 +523,25 @@ func (m *Mail) Approve(pub ed25519.PublicKey) error {
 	return nil
 }
 
-// syncAdmission republishes the transport's admitted set from policy: every peer we
-// hold a dial address for, plus every peer the user approved by key alone, minus the
-// blocked list. It is the only path by which admission changes, and every write to that
-// policy ends with it, which is what keeps the KeySet a projection of a single source of
-// truth rather than a second list that has to be kept in step by hand.
+// syncAdmission republishes the whole admission policy - the mode plus both lists behind it -
+// from the contacts layer: the allow list is every peer we hold a dial address for plus every
+// peer the user approved by key alone, minus the blocked list, and the deny list is the
+// blocked list itself. It is the only path by which admission changes, and every write to that
+// policy ends with it, which is what keeps the transport's sets a projection of a single source
+// of truth rather than two lists that have to be kept in step by hand.
+//
+// Which of the two lists decides admission is the persisted policy, and it defaults to the open
+// one: anyone who completes a tailcat handshake gets in, because the address carries the
+// pre-shared key and holding it is the consent, and the contact-request popup downstream of a
+// delivered message is the real gate. Only the block list refuses anyone then, which is what
+// keeps blocking, unblocking and the refused list meaningful without giving up the default. In
+// allowlist mode the same derivation narrows admission to exactly the peers we added or approved
+// - today's behaviour, now opt-in.
+//
+// The allow list is published under both modes and the deny list is loaded under both, so
+// switching policies is a change of decision rule and not a change of who is on either side of
+// it: a peer blocked while the node ran open stays blocked after the switch to allowlist mode,
+// and a peer added while it ran strict is still admitted after the switch back.
 //
 // Approved is what makes one-sided pairing possible at all. A peer that has added us but
 // whom we have not added is refused during the handshake, so we never learn a dial address
@@ -535,7 +557,7 @@ func (m *Mail) Approve(pub ed25519.PublicKey) error {
 // block: republishing an unchanged policy changes nothing.
 //
 // A failed contacts read must not publish an empty set, which would lock out every buddy
-// because a file could not be read. The last published set is kept instead, mirroring how
+// because a file could not be read. The last published policy is kept instead, mirroring how
 // Attach already treats a failed read.
 func (m *Mail) syncAdmission() {
 	n := m.nodeRef()
@@ -566,7 +588,45 @@ func (m *Mail) syncAdmission() {
 	for _, peerHex := range cf.Approved {
 		admit(peerHex)
 	}
-	n.SetAdmittedPeers(ids)
+	// The deny list is the block list as it stands, with no contacts filter on it: a
+	// blocked peer who is not in the allow list either is still someone the user said no
+	// to, and in the open policy that refusal is the only thing standing between them and
+	// a tunnel.
+	var denied []PeerID
+	for _, peerHex := range m.Blocked() {
+		if b, err := hex.DecodeString(peerHex); err == nil && len(b) == ed25519.PublicKeySize {
+			denied = append(denied, PeerID(b))
+		}
+	}
+	n.SetAdmissionPolicy(m.AllowlistOnly(), ids, denied)
+}
+
+// AllowlistOnly reports the admission policy in force: true means the transport admits only
+// the peers the contacts layer lists, false (the default) means it admits anyone who can
+// complete a handshake except the blocked ones.
+func (m *Mail) AllowlistOnly() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.allowlistOnly
+}
+
+// SetAllowlistOnly changes that policy and makes it take effect now. It is persisted to
+// config.json - the file the relay choice lives in - before anything else, so a daemon that
+// dies mid-switch comes back with the choice the user last made rather than the default.
+//
+// Publishing it is not optional bookkeeping: the switch itself is what takes access away.
+// Turning allowlist mode on drops everyone the contacts layer does not list, who were
+// admitted a moment earlier, and turning it off drops nobody except the block list. Both are
+// the transport's job, from the effective policy it was just given.
+func (m *Mail) SetAllowlistOnly(on bool) error {
+	if err := saveAllowlistOnly(m.datadir, on); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.allowlistOnly = on
+	m.mu.Unlock()
+	m.syncAdmission()
+	return nil
 }
 
 func (m *Mail) sortedBlockedLocked() []string {

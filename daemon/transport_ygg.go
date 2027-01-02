@@ -42,11 +42,13 @@ const transportName = "yggdrasil"
 // is no dial address to remember and no admission to grant.
 func (y *YggNode) AddPeerAddr(id PeerID, addr string) {}
 
-// SetAdmittedPeers is a no-op for Yggdrasil: the mesh has neither an admission
-// list nor a per-peer session to drop. Blocking on this transport is therefore
-// enforced by the mail layer alone, which is the honest reading of the
-// interface contract rather than a silent approximation.
-func (y *YggNode) SetAdmittedPeers(ids []PeerID) {}
+// SetAdmissionPolicy is a no-op for Yggdrasil: the mesh has neither an admission list nor
+// a per-peer session to drop, so the policy - in either mode - is meaningless here. There
+// is no allow list to publish and no deny list to enforce at the handshake, which is why
+// blocking on this transport stays mail-layer only. That is the honest reading of the
+// interface contract rather than a silent approximation, and it is the same reason
+// RefusedPeers, ForgetPeer and DropTunnel are no-ops here.
+func (y *YggNode) SetAdmissionPolicy(allowlistOnly bool, allowed []PeerID, denied []PeerID) {}
 
 // RefusedPeers is always nil for Yggdrasil: the mesh has no admission list to refuse
 // against, so nobody is ever turned away at a handshake and there is nothing to report.

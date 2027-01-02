@@ -102,31 +102,52 @@ type Transport interface {
 	DefaultPeers() []string
 	// AddPeerAddr registers a buddy's dial address (tailcat) so we can reach it.
 	// Admitting its key is deliberately NOT a side effect of knowing an address:
-	// the transport admits exactly the set published by SetAdmittedPeers. The
-	// Yggdrasil transport ignores this (routing is by node key, so no address is
+	// admission is whatever SetAdmissionPolicy last published, and nothing else.
+	// The Yggdrasil transport ignores this (routing is by node key, so no address is
 	// needed).
 	AddPeerAddr(id PeerID, addr string)
-	// SetAdmittedPeers publishes the complete set of peers allowed to dial our
-	// server. It is idempotent and reconciling: a peer missing from the set has
-	// its admission revoked and its live tunnel dropped, so calling it is how
-	// policy changes reach the network. Mail owns the policy (the addresses we
-	// hold, minus the block list) and is the only caller; the transport never
-	// widens or narrows the set on its own. Yggdrasil has no admission concept
-	// and ignores it, which is why blocking there stays mail-layer only.
-	SetAdmittedPeers(ids []PeerID)
+	// SetAdmissionPolicy publishes the admission policy in one call, because the two
+	// policies are decided from two different lists. Both lists are complete sets,
+	// never deltas, and the call is idempotent and reconciling: a peer that loses
+	// access under the policy now in force has it revoked and its live tunnel dropped,
+	// so calling it is how policy changes reach the network.
+	//
+	// allowlistOnly selects the policy. When true, the transport admits exactly
+	// `allowed` and refuses every other key. When false, the transport admits anyone
+	// who completes the tailcat handshake - the address carries a pre-shared key, so
+	// finishing the handshake already proves the peer holds our address, which is the
+	// consent upstream documents as the unguessable part of it - except the peers in
+	// `denied`.
+	//
+	// `denied` exists because in the open policy there is no enumerable allow list to
+	// push: "everyone" is not a set the transport can diff against what it published
+	// last, so the only part of that policy it can hold is the exceptions to it. It is
+	// also what makes blocking mean something on the open policy - without a deny list
+	// the transport could only refuse a peer by switching the whole node into
+	// allowlist mode, which is a different decision than the one the user made.
+	//
+	// Mail owns the policy and is the only caller; the transport never widens or
+	// narrows either list on its own. Yggdrasil has no admission concept and ignores
+	// it, which is why blocking there stays mail-layer only.
+	SetAdmissionPolicy(allowlistOnly bool, allowed []PeerID, denied []PeerID)
 	// RefusedPeers reports peers that were turned away at the handshake, newest
 	// attempt first (tailcat only). One-sided pairing is otherwise invisible: a peer
 	// that has added us is dropped before OnTCP runs, so no message, no prompt and no
-	// peer entry ever mentions it. The list is what the user approves from. A
-	// transport with no admission list returns nil and the status op omits the field.
+	// peer entry ever mentions it. The list is what the user approves from. Under the
+	// open policy nobody but a blocked peer is ever refused, so the list is empty there
+	// by construction rather than because nobody knocked. A transport with no admission
+	// list returns nil and the status op omits the field.
 	RefusedPeers() []refusedPeer
 	// ForgetPeer removes every trace of a peer from the transport: its dial address,
 	// its admission and any live session. This is deliberately separate from
-	// SetAdmittedPeers, because the two revocations mean different things. Blocking
+	// SetAdmissionPolicy, because the two revocations mean different things. Blocking
 	// withdraws reachability while keeping the record, so unblocking restores a
 	// working relationship with no new invite; forgetting is what a declined request
 	// does, and it must leave nothing behind, or we would keep dialing someone the
-	// user said no to. Yggdrasil has no addresses to forget and ignores it.
+	// user said no to. Under the open policy forgetting revokes nothing at the
+	// handshake - only the deny list does - which is exactly the difference between
+	// removing a buddy and blocking them. Yggdrasil has no addresses to forget and
+	// ignores it.
 	ForgetPeer(id PeerID)
 
 	// DropTunnel tears down a peer's live session and changes nothing about who may
@@ -136,9 +157,10 @@ type Transport interface {
 	//     peer can reconnect immediately and their next message arrives, on a new
 	//     tunnel. This is what declining a contact request does - it stops the
 	//     conversation in flight without deciding the peer is unwanted.
-	//   - SetAdmittedPeers (and so block): admission withdrawn. The live tunnel goes
-	//     too, but the address is kept, and their next handshake is refused until the
-	//     policy changes. They cannot reconnect on their own.
+	//   - SetAdmissionPolicy (and so block): admission withdrawn, by leaving the allow
+	//     list in allowlist mode or by entering the deny list in open mode. The live
+	//     tunnel goes too, but the address is kept, and their next handshake is refused
+	//     until the policy changes. They cannot reconnect on their own.
 	//   - ForgetPeer: both gone. Neither side can reach the other again without a
 	//     fresh invite exchange.
 	// A transport that holds no per-peer session ignores it, which is why declining on

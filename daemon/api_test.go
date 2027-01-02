@@ -858,3 +858,110 @@ func TestAPIDropTunnelOp(t *testing.T) {
 		t.Fatalf("short key droptunnel = %+v, want a key length error", resp)
 	}
 }
+
+// TestAPISetAdmissionOp pins the policy switch on the wire. "setadmission" must reach
+// Mail.SetAllowlistOnly and answer "admission" carrying the value now in force, rather than
+// falling through to the unknown-op path; a request that does not say which policy it wants
+// must be an error and must leave the policy alone, because answering one with the default
+// would quietly widen a node the user had narrowed; it must be idempotent; the choice must be
+// persisted in the same config.json the relay lives in, so a restart keeps it; and "status"
+// must report the same field - including when it is false - so a client can render the switch
+// without remembering what it last set. What the policy does to the network is the tailcat
+// transport's own test; this transport has no admission list, which the interface documents.
+func TestAPISetAdmissionOp(t *testing.T) {
+	_, api, _, sock := startAPIFixture(t)
+	client := dialAPI(t, sock)
+	dir := api.mail.datadir
+	cfgPath := filepath.Join(dir, "config.json")
+
+	// The default is reported, not assumed.
+	client.send(t, apiMessage{Op: "status", Id: "st0"})
+	resp := client.read(t, 5*time.Second)
+	if resp.Op != "status" {
+		t.Fatalf("op = %s, want status", resp.Op)
+	}
+	if resp.AllowlistOnly == nil {
+		t.Fatal("status omitted allowlist_only, so a client cannot tell off from unknown")
+	}
+	if *resp.AllowlistOnly {
+		t.Fatal("a fresh daemon came up allowlist-only, which is opt-in")
+	}
+
+	on := true
+	client.send(t, apiMessage{Op: "setadmission", AllowlistOnly: &on, Id: "ad1"})
+	resp = client.read(t, 5*time.Second)
+	if resp.Op != "admission" {
+		t.Fatalf("op = %s, want admission (routed elsewhere?): %+v", resp.Op, resp)
+	}
+	if resp.Id != "ad1" {
+		t.Fatalf("id = %s, want the request id echoed back", resp.Id)
+	}
+	if resp.AllowlistOnly == nil || !*resp.AllowlistOnly {
+		t.Fatalf("admission reply = %+v, want allowlist_only true", resp)
+	}
+	if !api.mail.AllowlistOnly() {
+		t.Fatal("the op answered without changing the policy")
+	}
+
+	// status now agrees, which is how a client redraws the option after the switch.
+	client.send(t, apiMessage{Op: "status"})
+	if resp = client.read(t, 5*time.Second); resp.AllowlistOnly == nil || !*resp.AllowlistOnly {
+		t.Fatalf("status after the switch = %+v, want allowlist_only true", resp.AllowlistOnly)
+	}
+
+	// Idempotent: asking for the policy that is already in force answers it rather than
+	// erroring, so a client that retries does not have to know what it set last.
+	client.send(t, apiMessage{Op: "setadmission", AllowlistOnly: &on})
+	if resp = client.read(t, 5*time.Second); resp.Op != "admission" || resp.AllowlistOnly == nil || !*resp.AllowlistOnly {
+		t.Fatalf("second setadmission = %+v, want admission with allowlist_only true", resp)
+	}
+
+	// Persisted where the relay lives, so the choice outlives the process that made it.
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"allowlist_only": true`) {
+		t.Fatalf("the policy was not persisted: %s", raw)
+	}
+	restarted, err := NewMail(dir, 50, 1<<20, time.Second)
+	if err != nil {
+		t.Fatalf("NewMail: %v", err)
+	}
+	defer restarted.Close()
+	if !restarted.AllowlistOnly() {
+		t.Fatal("a Mail rebuilt on the same datadir forgot the policy")
+	}
+
+	// Turning it back off answers false in the same field rather than dropping it, and the
+	// file says so too.
+	off := false
+	client.send(t, apiMessage{Op: "setadmission", AllowlistOnly: &off})
+	if resp = client.read(t, 5*time.Second); resp.Op != "admission" || resp.AllowlistOnly == nil || *resp.AllowlistOnly {
+		t.Fatalf("setadmission(false) = %+v, want admission with allowlist_only false", resp)
+	}
+	// The daemon's own view moved with it. `restarted` above is a different Mail, built
+	// while the policy was on and holding that value in memory, so it is not the thing to
+	// ask - which is exactly why the file and the live daemon are both checked here.
+	if api.mail.AllowlistOnly() {
+		t.Fatal("the running policy did not change")
+	}
+	if loadAllowlistOnly(dir) {
+		t.Fatal("the persisted policy still says allowlist-only")
+	}
+
+	// A request with no value is a malformed request, not a switch to the default.
+	client.send(t, apiMessage{Op: "setadmission"})
+	if resp = client.read(t, 5*time.Second); resp.Op != "error" || !strings.Contains(resp.Error, "allowlist_only") {
+		t.Fatalf("setadmission with no value = %+v, want an allowlist_only error", resp)
+	}
+	// Rebuilt from disk: what a restart would come back on.
+	after, err := NewMail(dir, 50, 1<<20, time.Second)
+	if err != nil {
+		t.Fatalf("NewMail: %v", err)
+	}
+	defer after.Close()
+	if after.AllowlistOnly() {
+		t.Fatal("the malformed request switched the policy after all")
+	}
+}

@@ -156,18 +156,29 @@ type TailcatNode struct {
 	priv    key.NodePrivate
 	psk     tailcat.PresharedKey
 	server  *tailcat.Server
-	// allowed is the set of node keys admitted to dial our server. tailcat v0.8
-	// replaced Server.AddAllowedClient with the AllowClient hook, so the set
-	// lives here and the hook reads it. The hook must be non-nil: a nil
-	// AllowClient admits everybody, while an empty set admits nobody, which is
-	// what we want before any buddy is added.
+	// allowed is the set of node keys admitted when the policy is allowlist-only.
+	// tailcat v0.8 replaced Server.AddAllowedClient with the AllowClient hook, so the
+	// sets live here and the hook reads them. The hook must be non-nil under either
+	// policy: a nil AllowClient admits everybody, which on the open policy would be
+	// almost right but would let a blocked peer through, while an empty set admits
+	// nobody, which is what allowlist mode wants before any buddy is added.
 	allowed tailcat.KeySet
-	// admitted mirrors which peers are currently published into allowed, so
-	// SetAdmittedPeers can diff against what it last published. It exists because
-	// KeySet has no list accessor and cannot be replaced wholesale: it holds a
-	// mutex that the server keeps a pointer into via the Contains hook. Guarded
-	// by mu. It is bookkeeping, never policy - Mail decides who belongs here.
-	admitted map[string]key.NodePublic
+	// denied is the veto the open policy is made of: everyone is admitted except the
+	// keys in here. It stays loaded in both modes so that switching policies cannot
+	// quietly un-block anyone, and it is what makes blocking mean something when there
+	// is no allow list to revoke them from.
+	denied tailcat.KeySet
+	// admitted and deniedMirror mirror what was last published into each KeySet, so
+	// SetAdmissionPolicy can diff against it. They exist because a KeySet has no list
+	// accessor and cannot be replaced wholesale: it holds a mutex that the server keeps
+	// a pointer into via the Contains hook. Guarded by mu. They are bookkeeping, never
+	// policy - Mail decides who belongs in each one.
+	admitted     map[string]key.NodePublic
+	deniedMirror map[string]key.NodePublic
+	// allowlistOnly is the admission policy in force: false (the default) admits any
+	// peer that can complete a handshake, true admits only the keys in allowed. Loaded
+	// from config.json at startup and republished by SetAdmissionPolicy. Guarded by mu.
+	allowlistOnly bool
 	// refused records peers that tried to dial our server and were turned away by the
 	// AllowClient hook: node key hex -> unix ms of the last attempt. It exists because a
 	// refused handshake is otherwise silent - OnTCP never runs, so no message arrives, no
@@ -250,23 +261,29 @@ func newTailcatNode(datadir string, region *tailcfg.DERPRegion, log *aimlessLogg
 	} else {
 		derpMapURL = "" // injected region (tests): no DERP map fetch
 	}
+	// The admission policy is read with the rest of the persisted config, before the
+	// server starts: the hook installed by startServer reads it, so the first
+	// handshake after a restart must already see the mode the user chose. Absent from
+	// config.json (every install predating the field) means the open default.
 	t := &TailcatNode{
-		datadir:     datadir,
-		priv:        priv,
-		psk:         psk,
-		logger:      log,
-		relay:       relay,
-		derpMapURL:  derpMapURL,
-		addrs:       make(map[string]string),
-		admitted:    make(map[string]key.NodePublic),
-		refused:     make(map[string]int64),
-		clients:     make(map[string]*tailcat.Client),
-		conns:       make(map[string]net.Conn),
-		connects:    make(map[string]chan struct{}),
-		awaitReply:  make(map[string]int64),
-		pathStamp:   make(map[string]int64),
-		pathAsked:   make(map[string]int64),
-		pathPinging: make(map[string]bool),
+		datadir:       datadir,
+		priv:          priv,
+		psk:           psk,
+		logger:        log,
+		relay:         relay,
+		derpMapURL:    derpMapURL,
+		addrs:         make(map[string]string),
+		admitted:      make(map[string]key.NodePublic),
+		deniedMirror:  make(map[string]key.NodePublic),
+		refused:       make(map[string]int64),
+		allowlistOnly: loadAllowlistOnly(datadir),
+		clients:       make(map[string]*tailcat.Client),
+		conns:         make(map[string]net.Conn),
+		connects:      make(map[string]chan struct{}),
+		awaitReply:    make(map[string]int64),
+		pathStamp:     make(map[string]int64),
+		pathAsked:     make(map[string]int64),
+		pathPinging:   make(map[string]bool),
 	}
 	if err := t.startServer(region, regionID, derpMapURL); err != nil {
 		return nil, err
@@ -448,9 +465,9 @@ func (t *TailcatNode) firePathUp(peerHex string) {
 
 // AddPeerAddr registers a buddy's dial address so we can dial it. It no longer
 // admits the peer's key: knowing how to reach someone is not the same decision
-// as letting them reach us, and admission has to stay revocable. The complete
-// admitted set is published by SetAdmittedPeers, which Mail calls whenever the
-// policy behind it changes.
+// as letting them reach us, and admission has to stay revocable. Who may dial us
+// is published by SetAdmissionPolicy, which Mail calls whenever the policy behind
+// it changes.
 func (t *TailcatNode) AddPeerAddr(id PeerID, addr string) {
 	peerHex := hex.EncodeToString(id)
 	t.mu.Lock()
@@ -458,31 +475,35 @@ func (t *TailcatNode) AddPeerAddr(id PeerID, addr string) {
 	t.mu.Unlock()
 }
 
-// SetAdmittedPeers makes the admitted set exactly ids and drops every peer that
-// leaves it.
+// SetAdmissionPolicy publishes the admission policy - the mode plus both complete lists
+// behind it - and drops every peer who loses access as a result.
 //
-// It is a diff rather than a rebuild because a KeySet cannot be replaced (it
-// holds a mutex the server keeps a pointer into) and has no list accessor, so
-// the admitted mirror is what makes "who is in there now" knowable.
+// With allowlistOnly true the admitted set is exactly `allowed`. With it false everybody
+// is admitted except the keys in `denied`. Both lists are whole sets, never deltas, so the
+// call reconciles: anyone who no longer passes the policy now in force is revoked, whether
+// they left a list or the mode changed underneath them.
 //
-// Revoking admission is only half of it: tailcat consults AllowClient when a
-// client connects, so a peer that is already connected keeps its tunnel until
-// DisconnectClient says otherwise. Both halves are what turn block from "denied
-// at the next restart" into "unreachable now". Our own outbound side is torn
-// down too, otherwise we would hold a client to a peer we have just banned.
+// Teardown therefore follows the EFFECTIVE policy rather than either list on its own, and
+// that is the only reading that survives a switch. Turning allowlist mode on must drop the
+// peers it has just excluded, who were connected a moment earlier under the open policy;
+// turning it off must drop nobody except the deny list, which is exactly what blocking was
+// always meant to do.
 //
-// The stored dial address is deliberately left alone. Blocking has to stay
-// reversible without a fresh invite exchange, so only admission and the live
-// session are withdrawn.
-func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
-	want := make(map[string]key.NodePublic, len(ids))
-	for _, id := range ids {
-		np, err := nodePublicFromPeerID(id)
-		if err != nil {
-			continue
-		}
-		want[hex.EncodeToString(id)] = np
-	}
+// It is a diff rather than a rebuild because a KeySet cannot be replaced (it holds a mutex
+// the server keeps a pointer into) and has no list accessor, so the two mirrors are what
+// make "who is in there now" knowable.
+//
+// Revoking admission is only half of it: tailcat consults AllowClient when a client
+// connects, so a peer that is already connected keeps its tunnel until DisconnectClient
+// says otherwise. Both halves are what turn block from "denied at the next restart" into
+// "unreachable now". Our own outbound side is torn down too, otherwise we would hold a
+// client to a peer we have just banned.
+//
+// The stored dial address is deliberately left alone. Blocking has to stay reversible
+// without a fresh invite exchange, so only admission and the live session are withdrawn.
+func (t *TailcatNode) SetAdmissionPolicy(allowlistOnly bool, allowed []PeerID, denied []PeerID) {
+	wantAllowed := admissionSet(allowed)
+	wantDenied := admissionSet(denied)
 
 	type revoked struct {
 		peerHex string
@@ -492,24 +513,80 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 	var gone []revoked
 
 	t.mu.Lock()
-	for peerHex, np := range t.admitted {
-		if _, ok := want[peerHex]; ok {
+	oldAdmitted, oldDenied := t.admitted, t.deniedMirror
+	t.allowlistOnly = allowlistOnly
+	// Both KeySets are kept in step in both modes. Publishing the allow list while the
+	// open policy is in force costs nothing and means a switch to allowlist mode is
+	// decided by the mode alone, not by whatever happened to be in the set last.
+	for peerHex, np := range oldAdmitted {
+		if _, ok := wantAllowed[peerHex]; !ok {
+			t.allowed.Remove(np)
+		}
+	}
+	for peerHex, np := range wantAllowed {
+		if _, ok := oldAdmitted[peerHex]; !ok {
+			t.allowed.Add(np)
+		}
+	}
+	for peerHex, np := range oldDenied {
+		if _, ok := wantDenied[peerHex]; !ok {
+			t.denied.Remove(np)
+		}
+	}
+	for peerHex, np := range wantDenied {
+		if _, ok := oldDenied[peerHex]; !ok {
+			t.denied.Add(np)
+		}
+	}
+	t.admitted, t.deniedMirror = wantAllowed, wantDenied
+
+	// The candidates for teardown are everyone either mirror believed had a right to be
+	// here, plus everyone actually holding a session. The second half is what the open
+	// policy needs: a peer we never added is in neither mirror, and blocking or narrowing
+	// the policy has to reach them anyway.
+	candidates := make(map[string]key.NodePublic, len(oldAdmitted)+len(oldDenied)+len(t.conns)+len(t.clients))
+	for peerHex, np := range oldAdmitted {
+		candidates[peerHex] = np
+	}
+	for peerHex, np := range oldDenied {
+		candidates[peerHex] = np
+	}
+	for peerHex := range t.conns {
+		if np, err := nodePublicFromPeerHex(peerHex); err == nil {
+			candidates[peerHex] = np
+		}
+	}
+	for peerHex := range t.clients {
+		if np, err := nodePublicFromPeerHex(peerHex); err == nil {
+			candidates[peerHex] = np
+		}
+	}
+	for peerHex, np := range candidates {
+		if t.admitsLocked(np) {
 			continue
 		}
-		gone = append(gone, revoked{peerHex: peerHex, np: np, conn: t.conns[peerHex]})
-		t.allowed.Remove(np)
+		_, wasAdmitted := oldAdmitted[peerHex]
+		conn, client := t.conns[peerHex], t.clients[peerHex]
+		if !wasAdmitted && conn == nil && client == nil {
+			continue // never admitted and not connected: nothing to drop, nothing honest to log
+		}
+		gone = append(gone, revoked{peerHex: peerHex, np: np, conn: conn})
 	}
-	for peerHex, np := range want {
-		if _, ok := t.admitted[peerHex]; ok {
+
+	// A refusal the new policy no longer stands behind is the record of a question that
+	// has been answered. Leaving it in place would keep offering the user a peer to
+	// approve that already connects, and a record whose subject has changed status is not
+	// an audit trail. Doing it from the effective decision rather than from the add loop
+	// is what clears the refusals a switch to the open policy made obsolete.
+	for peerHex := range t.refused {
+		np, err := nodePublicFromPeerHex(peerHex)
+		if err != nil {
 			continue
 		}
-		t.allowed.Add(np)
-		// Admitting someone settles the question their refusal was asking. Leaving the
-		// entry behind would keep offering the user a peer to approve that already works,
-		// and a record whose subject has changed status is not an audit trail.
-		delete(t.refused, peerHex)
+		if t.admitsLocked(np) {
+			delete(t.refused, peerHex)
+		}
 	}
-	t.admitted = want
 	t.mu.Unlock()
 
 	// Outside the lock: DisconnectClient takes a tailcat lock, and closing a conn
@@ -521,6 +598,39 @@ func (t *TailcatNode) SetAdmittedPeers(ids []PeerID) {
 		t.evictConn(r.peerHex, r.conn)
 		t.logger.Printf("tailcat: admission revoked for %s - dropped the tunnel", shortHex(r.peerHex))
 	}
+}
+
+// admissionSet turns a published peer list into the keyed form the mirrors use: peer hex -
+// which on this transport is the node key - to node public key. An id that is not 32 bytes
+// cannot name a node key, so it is dropped rather than guessed at.
+func admissionSet(ids []PeerID) map[string]key.NodePublic {
+	want := make(map[string]key.NodePublic, len(ids))
+	for _, id := range ids {
+		np, err := nodePublicFromPeerID(id)
+		if err != nil {
+			continue
+		}
+		want[hex.EncodeToString(id)] = np
+	}
+	return want
+}
+
+// nodePublicFromPeerHex reads a per-peer map key back into the node key it is.
+func nodePublicFromPeerHex(peerHex string) (key.NodePublic, error) {
+	id, err := peerIDFromHex(peerHex)
+	if err != nil {
+		return key.NodePublic{}, err
+	}
+	return nodePublicFromPeerID(id)
+}
+
+// admitsLocked is the decision the policy in force makes, with no bookkeeping. Callers
+// hold mu; a KeySet's own lock is taken inside it, never the other way round.
+func (t *TailcatNode) admitsLocked(k key.NodePublic) bool {
+	if t.allowlistOnly {
+		return t.allowed.Contains(k)
+	}
+	return !t.denied.Contains(k)
 }
 
 // refusedWindow is how long a refused handshake stays reportable. One-sided pairing
@@ -538,16 +648,27 @@ const refusedMax = 64
 // handshake path, and the read already reports only the newest refusedMax.
 const refusedMapMax = 4 * refusedMax
 
-// allowClient is the server's admission hook. It reports exactly what the admitted set
+// allowClient is the server's admission hook. It reports exactly what the policy in force
 // says and, when it says no, records the attempt - so a refusal shows up in status instead
 // of vanishing into the relay.
 //
-// The decision is unchanged in every case: it is still t.allowed.Contains, and nothing
-// here can admit a peer that policy has not published. Recording happens only on the false
-// path and takes mu for a single map store. tailcat calls this during the handshake, so
-// the hook must stay cheap and must never call back into the transport under the lock.
+// The decision is t.admitsLocked and nothing else: on the open policy a peer that is not on
+// the deny list gets through without ever appearing in any list we published, and nothing
+// here can admit a peer the policy has not published. Because the record is only written on
+// the false path, a peer admitted under the open policy can never show up as refused.
+//
+// The hook must stay installed under the open policy too, even though "admit everyone" looks
+// like a job for no hook at all: a nil AllowClient admits everybody, which would sail a
+// blocked peer straight through. An empty allowed set admits nobody, which is what allowlist
+// mode wants before any buddy is added.
+//
+// Recording takes mu for a single map store. tailcat calls this during the handshake, so the
+// hook must stay cheap and must never call back into the transport under the lock.
 func (t *TailcatNode) allowClient(k key.NodePublic) bool {
-	if t.allowed.Contains(k) {
+	t.mu.Lock()
+	admit := t.admitsLocked(k)
+	t.mu.Unlock()
+	if admit {
 		return true
 	}
 	t.noteRefused(k)
@@ -650,7 +771,7 @@ func (t *TailcatNode) ForgetPeer(id PeerID) {
 	delete(t.pathAsked, peerHex)
 	delete(t.pathPinging, peerHex)
 	t.mu.Unlock()
-	// Outside the lock, exactly as in SetAdmittedPeers: DisconnectClient takes a
+	// Outside the lock, exactly as in SetAdmissionPolicy: DisconnectClient takes a
 	// tailcat lock, and closing the conn re-enters through evictConn.
 	if wasAdmitted {
 		t.allowed.Remove(np)
@@ -675,7 +796,7 @@ func (t *TailcatNode) ForgetPeer(id PeerID) {
 // path reading, because the relationship that reading describes survives the dropped
 // session; contrast ForgetPeer, where there is no relationship left to describe.
 //
-// The lock order is SetAdmittedPeers' and ForgetPeer's: the state is read under mu,
+// The lock order is SetAdmissionPolicy's and ForgetPeer's: the state is read under mu,
 // which is then released, and only after that do DisconnectClient and the close run -
 // DisconnectClient takes a tailcat lock, and closing a conn wakes readLoop, which
 // returns through evictConn and wants mu.
@@ -696,7 +817,7 @@ func (t *TailcatNode) DropTunnel(id PeerID) {
 	}
 	dropped := conn != nil || client != nil
 	if wasAdmitted && t.server != nil {
-		// Outside the lock, exactly as in SetAdmittedPeers and ForgetPeer.
+		// Outside the lock, exactly as in SetAdmissionPolicy and ForgetPeer.
 		if t.server.DisconnectClient(np) {
 			dropped = true
 		}
