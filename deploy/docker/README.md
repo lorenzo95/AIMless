@@ -116,7 +116,7 @@ docker compose up -d --force-recreate
 docker compose pull && docker compose up -d --force-recreate
 
 # or pin a specific release tag (or branch / commit sha)
-AIMLESS_VERSION=v0.9.32 docker compose up -d --force-recreate
+AIMLESS_VERSION=v0.9.33 docker compose up -d --force-recreate
 ```
 
 `AIMLESS_FETCH` defaults to `always`: every start re-fetches the artifacts for

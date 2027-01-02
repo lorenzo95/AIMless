@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const buildVersion = "aimlessd/0.9.32"
+const buildVersion = "aimlessd/0.9.33"
 
 // protocolVersion identifies the wire format spoken to other daemons. Peers on a
 // different version are ignored rather than misparsed; there is no compat layer.
