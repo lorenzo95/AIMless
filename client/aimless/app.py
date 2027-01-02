@@ -1177,6 +1177,14 @@ class AimlessApp:
         if self.quitting:
             return GLib.SOURCE_REMOVE
         self._prune_history()
+        # Requests can also be raised by history replay, which has no live event to
+        # piggyback on. Without this a replayed message from a stranger would sit
+        # queued and unmentioned until something else woke the dialog. Cheap when
+        # nothing is pending: it returns straight away.
+        win = getattr(self, "window", None)
+        if win is not None and not self.locked:
+            win.surface_pending_requests()
+
         if self.supervisor.external:
             if getattr(self, "_awaiting_connect", False):
                 return GLib.SOURCE_CONTINUE

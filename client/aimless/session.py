@@ -277,7 +277,12 @@ class Session:
                 self.store.unmute(node)
         self.self_screen = contacts.get("_self", {}).get("screen", "anonymous")
         self.client = Client(self.daemon, self.identity, self.self_screen)
-        self.sync = Sync(self.client, self.store)
+        # Replay needs to know who is already a buddy so it can raise the same contact
+        # request the live receive path does, instead of storing the message and
+        # letting the sidebar hide a conversation nobody was ever asked about.
+        self.sync = Sync(self.client, self.store,
+                         known_nodes=lambda: {i.get("node") for i in self.contacts().values()})
+
         self.pubkey_hex = self.client.pubkey_hex
 
     def contacts(self):

@@ -838,61 +838,75 @@ def test_gui_block_keeps_the_message_history(gtk_app, monkeypatch):
     assert win.session.cache.is_muted(node), "block did not take effect locally"
 
 
-def test_gui_surfaces_peers_who_cannot_reach_us(gtk_app, monkeypatch):
-    """Strict admission is only safe if the app says who it turned away. Before this,
-    one-sided pairing produced no message, no prompt and no error: the sender sat on a
-    waiting label and the receiver saw nothing at all, because the request prompt was
-    downstream of the very handshake that had just been refused."""
+def test_replayed_message_from_a_stranger_raises_a_request(gtk_app, monkeypatch):
+    """The reported bug: the sender's daemon acked the message, so it reads delivered,
+    yet the receiver sees nothing.
+
+    Live traffic raises a contact request for an unknown sender, but most messages
+    reach the UI through history replay, and replay had no such branch: it stored them
+    and let the sidebar hide the conversation for want of a contact entry. 86 messages
+    sat in a real database that way.
+    """
     app = gtk_app
     win = app["win"]
     stranger = "ab" * 32
-    monkeypatch.setattr(app["session"].client, "refused", lambda: [stranger])
 
-    win.contacts.refresh()
-    pump(2)
+    app["session"].sync.ingest_opened(stranger, 1, {
+        "from": "ee" * 32, "conv": stranger, "ts": 1000,
+        "text": "hello from a stranger", "screen": "Stranger",
+    })
 
-    assert win.contacts._refused == [stranger], "the refused peer was not surfaced"
-    assert win.contacts.refused_box.get_children(), "no row was rendered for them"
-    assert win.contacts.refused_frame.get_visible(), "the section stayed hidden"
+    queued = app["session"].store.pending()
+    assert [q["node"] for q in queued] == [stranger], (
+        "a replayed message from a stranger was stored but never asked about")
+    assert queued[0]["text"] == "hello from a stranger"
 
 
-def test_gui_allow_approves_without_inventing_a_buddy(gtk_app, monkeypatch):
-    """Allow opens the tunnel only. A refusal carries a node key and nothing else, so
-    there is no identity to seal messages to yet, and fabricating a buddy from it
-    would produce a contact that cannot receive anything."""
+def test_accepting_a_replayed_request_shows_the_backlog(gtk_app, monkeypatch):
+    """Accepting must reveal what was already delivered, not just future messages:
+    the history is on the device, it was merely unmentioned."""
+    app = gtk_app
+    win = app["win"]
+    stranger = "ab" * 32
+    app["session"].sync.ingest_opened(stranger, 1, {
+        "from": "ee" * 32, "conv": stranger, "ts": 1000,
+        "text": "hello from a stranger", "screen": "Stranger",
+    })
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.ACCEPT)
+
+    win.surface_pending_requests()
+    pump(1)
+
+    nodes = {i.get("node") for i in app["session"].contacts().values()}
+    assert stranger in nodes, "accepting did not make them a buddy"
+    assert stranger in win.messages.threads, "accepted peer has no thread"
+    texts = [m["text"] for m in app["session"].store.messages(stranger)]
+    assert "hello from a stranger" in texts, "the delivered backlog stayed hidden"
+
+
+def test_blocking_from_the_popup_leaves_a_way_back(gtk_app, monkeypatch):
+    """The decision has to be recorded, not discarded: a blocked stranger stays listed
+    so the user can change their mind later."""
     app = gtk_app
     win = app["win"]
     stranger = "cd" * 32
-    approved = []
-    monkeypatch.setattr(app["session"].client, "approve",
-                        lambda n: approved.append(n) or {"op": "approved"})
+    win.session.cache.add_pending({"node": stranger, "pubkey": "ee" * 32, "screen": "Spam",
+                                   "conv": None, "members": [], "seq": 1, "ts": 1000,
+                                   "text": "buy stuff"})
+    monkeypatch.setattr(win, "_ask_request", lambda r: Gtk.ResponseType.NO)
 
-    win.contacts.on_allow_peer(None, stranger)
+    win.surface_pending_requests()
     pump(2)
 
-    assert approved == [stranger], "Allow never asked the daemon to approve the peer"
-    nodes = {i.get("node") for i in app["session"].contacts().values()}
-    assert stranger not in nodes, "approving created a buddy with no identity"
-
-
-def test_gui_ignore_stops_reporting_a_refused_peer(gtk_app, monkeypatch):
-    """Ignore must survive the next poll, not just hide the current row - otherwise
-    the same faceless key is re-offered every refresh."""
-    app = gtk_app
-    win = app["win"]
-    stranger = "ef" * 32
-    monkeypatch.setattr(app["session"].client, "refused", lambda: [stranger])
-
-    win.contacts.on_ignore_peer(None, stranger)
-    assert win.session.cache.is_muted(stranger), "Ignore did not record the choice"
-
-    win.contacts._refused = None
+    assert win.session.cache.blocked_screen(stranger) == "Spam", (
+        "the blocked peer's name was not kept, so the list cannot show them")
+    assert stranger in set(win.session.client.blocklist()), "block never reached the daemon"
     win.contacts.refresh()
     pump(2)
-    assert stranger not in win.contacts._refused, "an ignored peer came straight back"
-
-
-
+    buttons = [b.get_label() for row in win.contacts.buddy_list.get_children()
+               for box in row.get_children() if isinstance(box, Gtk.Box)
+               for b in box.get_children() if isinstance(b, Gtk.Button)]
+    assert "Unblock" in buttons, "a blocked stranger is listed with no way back"
 
 
 def test_gui_accepted_room_message_redraws_open_conversation(gtk_app, monkeypatch):

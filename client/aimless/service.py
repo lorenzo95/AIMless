@@ -17,17 +17,45 @@ from .store import ROOM_INVITED, ROOM_JOINED
 
 
 class Sync:
-    def __init__(self, client, store):
+    def __init__(self, client, store, known_nodes=None):
         self.client = client
         self.store = store
+        # A callable returning the node keys already in the user's contact list,
+        # supplied by the session. Absent means "everyone is known", so callers with no
+        # user to prompt (the CLI) never queue requests.
+        self._known_nodes = known_nodes
+        self._known_cache = None
+
+    def _reset_known_cache(self):
+        """Called at the start of each pass so a contact added moments ago is
+        reflected, without re-reading contacts.json once per replayed message."""
+        self._known_cache = None
+
+    def _known(self, peer: str) -> bool:
+        """Whether this peer is already one of ours.
+
+        An unavailable answer counts as known: a failing contacts read must not
+        manufacture prompts for people who are already added.
+        """
+        if self._known_nodes is None:
+            return True
+        if self._known_cache is None:
+            try:
+                self._known_cache = {n for n in self._known_nodes() if n}
+            except Exception:
+                self._known_cache = set()
+        return peer in self._known_cache
 
     def fetch(self, peers) -> dict:
         """Fetch the new tail of each peer's stream. Daemon I/O only."""
         return {p: self.client.history(p, self.store.cursor(p)) for p in peers}
 
+
     def apply(self, peer: str, resp: dict) -> int:
         """Route a fetched history response into the store. Returns new count."""
+        self._reset_known_cache()
         after = self.store.cursor(peer)
+
         max_seen = after
         added = 0
         for m in resp.get("msgs", []):
@@ -66,7 +94,9 @@ class Sync:
 
     def ingest_opened(self, peer: str, seq: int, opened: dict):
         """Store an already-decrypted message and advance the peer watermark."""
+        self._reset_known_cache()
         conv, new = self._route(peer, seq, opened)
+
         if seq > self.store.cursor(peer):
             self.store.set_cursor(peer, seq)
         return conv, new
@@ -96,7 +126,21 @@ class Sync:
                 # reach us at all.
                 self.client.register_room_members(members.values())
         new = self.store.ingest(conv, peer, seq, opened["ts"], opened["text"])
+        if (new and not members and conv == peer
+                and not self.store.is_muted(peer) and not self._known(peer)):
+            # A DM from a peer we have never added. The live receive path raises a
+            # contact request for exactly this case, but most traffic reaches the UI
+            # through history replay, and replay had no such branch: an unknown peer's
+            # messages were stored, then hidden by the sidebar for want of a contact
+            # entry. "delivered" with nothing on screen was the result.
+            self.store.add_pending({
+                "node": peer, "pubkey": opened.get("from"),
+                "screen": opened.get("screen") or peer[:8],
+                "conv": peer, "members": [],
+                "seq": seq, "ts": opened["ts"], "text": opened["text"],
+            })
         return conv, new
+
 
 
 def can_admit_roster(store, conv: str) -> bool:
