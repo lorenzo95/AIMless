@@ -244,29 +244,34 @@ class AimlessWindow(Gtk.Window):
         # nobody in it is what that produced.
         others = [m for m in (req.get("members") or [])
                   if m.get("node") and m["node"] != self.session.self_node]
-        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
-                                message_type=Gtk.MessageType.QUESTION,
-                                buttons=Gtk.ButtonsType.NONE)
+        nl = chr(10)
         if others:
             names = ", ".join(m.get("screen") or m["node"][:8] for m in others)
-            dlg.set_text(f"{req['screen']} invited you to a conversation")
-            dlg.format_secondary_text(
-                f"Joining lets these people reach you:\n  {names}\n\n"
-                + (req.get("text") or "")[:300])
-            dlg.add_buttons("Don't join", Gtk.ResponseType.REJECT,
-                            "Join, buddies only", Gtk.ResponseType.YES,
-                            "Add & join", Gtk.ResponseType.ACCEPT)
-            dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+            text = f"{req['screen']} invited you to a conversation"
+            secondary = nl.join(["Joining lets these people reach you:", "  " + names, "",
+                                 (req.get("text") or "")[:300]])
+            buttons = ("Don't join", Gtk.ResponseType.REJECT,
+                       "Join, buddies only", Gtk.ResponseType.YES,
+                       "Add & join", Gtk.ResponseType.ACCEPT)
         else:
-            dlg.set_text(f"{req['screen']} wants to chat with you")
-            dlg.format_secondary_text((req.get("text") or "")[:300])
-            dlg.add_buttons("Deny", Gtk.ResponseType.REJECT,
-                            "Accept", Gtk.ResponseType.ACCEPT,
-                            "Block", Gtk.ResponseType.NO)
-            dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+            text = f"{req['screen']} wants to chat with you"
+            secondary = (req.get("text") or "")[:300]
+            buttons = ("Deny", Gtk.ResponseType.REJECT,
+                       "Accept", Gtk.ResponseType.ACCEPT,
+                       "Block", Gtk.ResponseType.NO)
+        # MessageDialog takes its text at construction; it has no set_text, and
+        # building it first only to fill it in later fails at the moment the user is
+        # waiting for a dialog.
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE, text=text)
+        dlg.format_secondary_text(secondary)
+        dlg.add_buttons(*buttons)
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
         resp = dlg.run()
         dlg.destroy()
         return resp
+
 
 
     def daemon_block_set(self, node, blocked, on_done=None):
@@ -329,8 +334,16 @@ class AimlessWindow(Gtk.Window):
         self._request_open = True
         try:
             choice = self._ask_request(req)
+        except Exception:
+            # The request has already been popped, so a dialog that cannot be built
+            # would otherwise consume it: the sender disappears and is never asked
+            # about again, while their messages keep arriving unseen. Put it back
+            # before letting the error surface.
+            self.session.cache.add_pending(req)
+            raise
         finally:
             self._request_open = False
+
         roster = [m for m in (req.get("members") or [])
                   if m.get("node") and m["node"] != self.session.self_node]
         conv = req.get("conv") or req["node"]

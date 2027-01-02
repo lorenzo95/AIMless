@@ -4007,3 +4007,46 @@ def test_poll_surfaces_queued_contact_requests():
     calls.clear()
     assert app.poll() == GLib.SOURCE_CONTINUE
     assert calls == [], "surfaced a request with no window to show it in"
+
+
+def test_ask_request_builds_for_both_shapes(gtk_app, monkeypatch):
+    """Construct the dialog for real, for both a DM and a room invitation.
+
+    Every other request test monkeypatches _ask_request away, so the dialog itself was
+    never built by the suite - which is how a call to MessageDialog.set_text, a method
+    that does not exist, reached a release. It crashed at the exact moment a user was
+    waiting for a prompt, and because the request had already been popped it was lost.
+    """
+    win = gtk_app["win"]
+    monkeypatch.setattr(Gtk.MessageDialog, "run", lambda self: Gtk.ResponseType.ACCEPT)
+
+    dm = {"node": "ab" * 32, "pubkey": "ee" * 32, "screen": "Bob", "conv": None,
+          "members": [], "seq": 1, "ts": 1000, "text": "hi there"}
+    assert win._ask_request(dm) == Gtk.ResponseType.ACCEPT
+
+    room = dict(dm, conv="1" * 64, members=[
+        {"node": win.session.self_node, "pubkey": "p", "screen": "me", "addr": "tcME"},
+        {"node": "cd" * 32, "pubkey": "ff" * 32, "screen": "Carol", "addr": "tcC"}])
+    assert win._ask_request(room) == Gtk.ResponseType.ACCEPT
+
+
+def test_a_dialog_failure_puts_the_request_back(gtk_app, monkeypatch):
+    """A request is popped before the dialog is built, so a failure there must not
+    consume it: the sender would vanish and never be asked about again while their
+    messages kept arriving unseen."""
+    win = gtk_app["win"]
+    node = "ef" * 32
+    req = {"node": node, "pubkey": "ee" * 32, "screen": "Mallory", "conv": None,
+           "members": [], "seq": 1, "ts": 1000, "text": "buy stuff"}
+    win.session.cache.add_pending(req)
+
+    def boom(_r):
+        raise RuntimeError("dialog could not be built")
+
+    monkeypatch.setattr(win, "_ask_request", boom)
+    with pytest.raises(RuntimeError):
+        win.surface_pending_requests()
+
+    assert [q["node"] for q in win.session.cache.pending()] == [node], (
+        "a failed dialog swallowed the request")
+    assert not getattr(win, "_request_open", False), "the prompt is stuck open"
